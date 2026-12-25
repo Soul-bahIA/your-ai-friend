@@ -1,5 +1,5 @@
 // Control Center (CC LOT 1) — interface d'administration de Soulbah : arrêt d'urgence, SAFE MODE, interrupteurs
-// maîtres, santé, garde-fous, historique, rôles. Accès : PDG / Super Admin / Admin, session d'administration
+// maîtres, santé, garde-fous, historique, rôles, projets (CC LOT 2). Accès : PDG / Super Admin / Admin, session d'administration
 // ouverte par un code TOTP local. Le serveur reste seul juge des droits : l'interface ne fait que les refléter.
 import { useCallback, useEffect, useState } from "react";
 import { Gauge, LogOut, Lock, Terminal } from "lucide-react";
@@ -29,6 +29,7 @@ import HealthPanel from "@/components/controlCenter/HealthPanel";
 import GuardrailsPanel from "@/components/controlCenter/GuardrailsPanel";
 import HistoryPanel from "@/components/controlCenter/HistoryPanel";
 import RolesPanel from "@/components/controlCenter/RolesPanel";
+import ProjectsPanel from "@/components/controlCenter/ProjectsPanel";
 
 const Notice = ({ title, children }: { title: string; children: React.ReactNode }) => (
   <Card className="max-w-2xl" data-testid="cc-notice">
@@ -167,6 +168,7 @@ const ControlCenter = () => {
             <TabsTrigger value="guardrails">Garde-fous</TabsTrigger>
             <TabsTrigger value="history">Historique</TabsTrigger>
             <TabsTrigger value="roles">Rôles</TabsTrigger>
+            <TabsTrigger value="projects">Projets</TabsTrigger>
           </TabsList>
           <TabsContent value="health">
             <HealthPanel onSessionLost={() => void loadMe()} />
@@ -182,6 +184,9 @@ const ControlCenter = () => {
           </TabsContent>
           <TabsContent value="roles">
             <RolesPanel topRole={me.top_role} selfId={me.user_id} onSessionLost={() => void loadMe()} />
+          </TabsContent>
+          <TabsContent value="projects">
+            <ProjectsPanel topRole={me.top_role} onSessionLost={() => void loadMe()} />
           </TabsContent>
         </Tabs>
         <p className="text-[11px] text-muted-foreground">

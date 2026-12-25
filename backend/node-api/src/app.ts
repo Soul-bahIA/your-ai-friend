@@ -39,6 +39,7 @@ import { capabilityRoutes } from "./v2/routes/capabilities.js";
 import { chatHistoryRoutes } from "./routes/chatHistory.js";
 import { resourceRoutes } from "./v2/routes/resources.js";
 import { adminRoutes } from "./routes/admin.js";
+import { projectRoutes } from "./routes/projects.js";
 import { refuseAgentOnAdminPaths } from "./trustedCore/requireAdmin.js";
 
 /** Erreurs : 4xx → message explicite ; 5xx → message générique (détail journalisé uniquement). */
@@ -186,6 +187,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   // CC LOT 1 : Trusted Core — identité d'administration (TOTP local, sessions), état du système (STOP SOULBAH,
   // SAFE MODE, interrupteurs maîtres), santé, garde-fous, rôles. Jamais accessible à une clé agent.
   await app.register(adminRoutes);
+  await app.register(projectRoutes); // ← CC LOT 2 : registre des projets (lecture seule)
 
   return app;
 }

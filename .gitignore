@@ -56,3 +56,6 @@ soulbah.config.json
 
 # Supabase CLI (lien du projet, URL du pooler) : jamais versionné
 supabase/.temp/
+
+# Fixtures temporaires des tests du registre des projets (CC LOT 2) : hors de %TEMP% (AppData refusé)
+backend/node-api/.test-tmp/

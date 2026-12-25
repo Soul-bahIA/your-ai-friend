@@ -21,7 +21,8 @@ const PATTERNS: { re: RegExp; repl: string }[] = [
   { re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, repl: SECRET_LABEL }, // JWT
   { re: /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}/gi, repl: `$1 ${SECRET_LABEL}` },
   {
-    re: /\b(password|passwd|pwd|mot_de_passe|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)(\s*[=:]\s*)["']?([^\s"'&,;]{6,})["']?/gi,
+    // Préfixe admis (DB_PASSWORD=, JWT_SECRET=, GITHUB_TOKEN=) : « \b » ne sépare pas « _ » d'une lettre.
+    re: /\b([A-Za-z0-9_]*?(?:password|passwd|pwd|mot_de_passe|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret))(\s*[=:]\s*)["']?([^\s"'&,;]{6,})["']?/gi,
     repl: `$1$2${SECRET_LABEL}`,
   },
 ];

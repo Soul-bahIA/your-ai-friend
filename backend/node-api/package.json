@@ -12,7 +12,8 @@
     "test": "vitest run",
     "test:pg": "vitest run test/integration --no-file-parallelism",
     "admin:bootstrap": "tsx src/cli/adminBootstrap.ts",
-    "proof:cc01": "tsx test/e2e/ccLot1Proof.ts"
+    "proof:cc01": "tsx test/e2e/ccLot1Proof.ts",
+    "proof:cc02": "tsx test/e2e/ccLot2Proof.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.3.0",

@@ -388,7 +388,7 @@ export const fetchGuardrails = (signal?: AbortSignal) => adminFetch<{ guardrails
 export const fetchRoles = (signal?: AbortSignal) =>
   adminFetch<{ assignments: RoleAssignment[] }>("/api/admin/roles", { signal }).then((r) => r.assignments ?? []);
 
-const withCode = (body: Record<string, unknown>, totp?: string) => (totp && totp.trim() ? { ...body, totp_code: totp.trim() } : body);
+export const withCode = (body: Record<string, unknown>, totp?: string) => (totp && totp.trim() ? { ...body, totp_code: totp.trim() } : body);
 
 export const setSwitch = (name: SwitchName, value: boolean | string, reason: string, totp?: string) =>
   adminFetch<{ switch: string; changed: boolean; from: unknown; to: unknown; opening: boolean; paused_tasks: number; resumed_tasks: number; state: SystemStateView }>(
