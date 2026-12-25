@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures as cf
+import contextvars
 import logging
 import os
 import shutil
@@ -229,7 +230,9 @@ def _synthesize_all(slides: list[dict], tmpdir: str, should_cancel: Callable[[],
         _synthesize(slides[idx]["narration"], paths[idx], timeout_s=_tts_timeout(deadline_at))
 
     pool = cf.ThreadPoolExecutor(max_workers=_tts_concurrency(), thread_name_prefix="soulbah-tts")
-    futures = [pool.submit(job, i) for i in range(len(slides))]
+    # CC LOT 1 : chaque tâche s'exécute dans une COPIE du contexte de la requête (politique du Trusted Core,
+    # garde réseau par requête) ; sans elle, le thread du pool verrait le mode du processus (cloud permis).
+    futures = [pool.submit(contextvars.copy_context().run, job, i) for i in range(len(slides))]
     try:
         pending = set(futures)
         while pending:

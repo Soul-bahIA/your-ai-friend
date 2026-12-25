@@ -5,7 +5,8 @@
 import type { Queryable } from "../../db.js";
 import type { SecurityLevel } from "../../lib/toolCatalog.js";
 import { audit, userActor } from "../audit.js";
-import { isSecurityLevel } from "../security/policy.js";
+import { isSecurityLevel, minLevel } from "../security/policy.js";
+import { userMaxSecurityLevel } from "../security/userCeiling.js";
 import { cancelSessionTasks, listSessionTasks, type TaskRow } from "../tasks/repo.js";
 import { isTerminal } from "../tasks/stateMachine.js";
 import { topologicalOrder, type Plan } from "./dag.js";
@@ -64,8 +65,10 @@ export interface CreateSessionInput {
 }
 
 export async function createSession(q: Queryable, userId: string, input: CreateSessionInput): Promise<SessionRow> {
-  const level = input.maxSecurityLevel ?? "L2";
-  if (!isSecurityLevel(level)) throw new Error("niveau de sécurité invalide");
+  const requested = input.maxSecurityLevel ?? "L2";
+  if (!isSecurityLevel(requested)) throw new Error("niveau de sécurité invalide");
+  // CC LOT 1 (défaut a) : une mission ne dépasse jamais le plafond de l'utilisateur (user_settings, L2 par défaut).
+  const level = minLevel(requested, await userMaxSecurityLevel(userId, q));
   const { rows } = await q.query(
     `INSERT INTO soulbah.sessions (user_id, goal, max_security_level, max_parallel_agents, budget_usd, environment, simulated)
      VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) RETURNING ${SESSION_COLS}`,

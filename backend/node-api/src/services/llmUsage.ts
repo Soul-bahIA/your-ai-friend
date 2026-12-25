@@ -6,9 +6,11 @@
 //    base répond. Une ligne par appel à python-ia (les sauts de repli sont agrégés par
 //    python-ia ; la liste des modèles va dans metadata.models). Jamais bloquant : un échec
 //    d'écriture est journalisé, la réponse à l'utilisateur n'en dépend pas.
-import { isDbReady, pool } from "../db.js";
+//  - CC LOT 1 (défaut c) : le contexte peut porter la mission (withModelContext) ; le coût est alors
+//    ajouté à soulbah.sessions.spent_usd dans la MÊME transaction que la ligne tool_calls (budgets).
+import { isDbReady, pool, withTransaction } from "../db.js";
 import { logger } from "../lib/logger.js";
-import { currentUserId } from "../lib/requestStore.js";
+import { currentModelContext } from "./modelBudget.js";
 
 export interface LlmUsage {
   calls: number;
@@ -91,7 +93,15 @@ export async function persistModelCall(path: string, usage: LlmUsage, ctx: ToolC
   if (usage.calls <= 0 || !isDbReady()) return false;
   const q = modelCallRow(path, usage, ctx);
   try {
-    await pool.query(q.sql, q.values);
+    if (ctx.sessionId && usage.cost_usd !== null && usage.cost_usd > 0) {
+      // Budget de la mission : la ligne de métrage et la dépense avancent ensemble (ou pas du tout).
+      await withTransaction(async (client) => {
+        await client.query(q.sql, q.values);
+        await client.query("UPDATE soulbah.sessions SET spent_usd = spent_usd + $2 WHERE id = $1", [ctx.sessionId, usage.cost_usd]);
+      });
+    } else {
+      await pool.query(q.sql, q.values);
+    }
     return true;
   } catch (e) {
     logger.warn({ path, err: (e as Error).message }, "tool_calls : métrage du modèle non enregistré");
@@ -100,8 +110,9 @@ export async function persistModelCall(path: string, usage: LlmUsage, ctx: ToolC
 }
 
 /**
- * Agrège, journalise et persiste un usage rapporté par python-ia. `ctx` explicite, sinon
- * l'utilisateur de la requête courante ; sans utilisateur attribuable, pas de ligne.
+ * Agrège, journalise et persiste un usage rapporté par python-ia. `ctx` explicite, sinon le contexte de
+ * modèle courant (withModelContext), sinon l'utilisateur de la requête courante ; sans utilisateur
+ * attribuable, pas de ligne.
  * Renvoie true si une ligne tool_calls a été écrite.
  */
 export async function recordLlmUsage(path: string, usage: LlmUsage, ctx?: ToolCallContext): Promise<boolean> {
@@ -118,10 +129,7 @@ export async function recordLlmUsage(path: string, usage: LlmUsage, ctx?: ToolCa
   totals.byPath.set(path, cur);
   logger.info({ path, llm_usage: usage }, "usage LLM (python-ia)");
 
-  const context = ctx ?? (() => {
-    const userId = currentUserId();
-    return userId ? { userId } : undefined;
-  })();
+  const context = ctx ?? currentModelContext();
   if (!context) return false;
   return persistModelCall(path, usage, context);
 }

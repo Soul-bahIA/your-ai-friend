@@ -22,7 +22,17 @@ Rôle : un processus principal par PC qui
      un worker mort sans final est relancé en reprise (même tentative, même bail) au plus
      MAX_LOCAL_RESTARTS fois, puis ERROR crash ;
   6. arrêt (Ctrl+C / SIGTERM) : plus de bail, fichiers d'arrêt posés, workers interrompus
-     (aucun final : la prochaine réconciliation reprendra), arbres restants tués.
+     (aucun final : la prochaine réconciliation reprendra), arbres restants tués ;
+  7. **ordres du Trusted Core** (CC LOT 1) : `GET control` toutes les 2 s. STOP SOULBAH → arbres de
+     TOUS les workers tués sur-le-champ (sans attendre le keepalive), tâches oubliées (le serveur les a
+     passées BLOCKED et les remettra READY à la levée), aucun bail demandé tant qu'il dure. SAFE MODE ou
+     contrôle de l'ordinateur coupé → keepalive immédiat : le serveur arrête lui-même les tâches concernées
+     (au-dessus de L0, ou qui pilotent le bureau) et répond « stop ». État illisible (réseau, 503, réponse
+     incomplète) → le dernier état connu reste appliqué (un STOP n'est jamais levé par une panne) ; 404
+     (serveur sans Trusted Core, mandataire) → arrêt par le keepalive, nouvel essai toutes les 30 s. Lecture
+     en tête de chaque cycle (un STOP n'attend pas la file d'envoi) ; aucune reprise locale d'un worker
+     pendant un STOP. Limite : un programme lancé par une tâche qui sort volontairement du Job Object
+     (CREATE_BREAKAWAY_FROM_JOB, comme les applications ouvertes par open_app) survit au STOP.
 
 Codes de sortie : 0 arrêt normal · 2 configuration refusée · 3 clé agent refusée ·
 4 runtime incompatible (426) · 5 un autre exécutant local tourne déjà.
@@ -79,6 +89,8 @@ HANG_MARGIN_S = 60.0
 SHUTDOWN_GRACE_S = 8.0
 DEFAULT_LEASE_SECONDS = 90.0
 MAX_REGISTER_DELAY_S = 60.0
+CONTROL_POLL_S = 2.0  # CC LOT 1 : lecture des ordres du Trusted Core (STOP < 10 s)
+CONTROL_REPROBE_S = 30.0  # serveur sans ordres (404) : nouvel essai périodique (mise à jour, mandataire, panne)
 
 
 def max_slots_from_env() -> int:
@@ -107,7 +119,8 @@ class Supervisor:
     def __init__(self, cfg: Config, client: RuntimeClient, journal: Journal, max_slots: int, *,
                  python: str | None = None, tick_s: float = 1.0, hang_margin_s: float = HANG_MARGIN_S,
                  now: Callable[[], float] = time.monotonic,
-                 memory: Callable[[], dict[str, Any]] = soulbah_resources.memory):
+                 memory: Callable[[], dict[str, Any]] = soulbah_resources.memory,
+                 control_poll_s: float = CONTROL_POLL_S):
         self.cfg = cfg
         self._memory = memory
         self.policy = soulbah_resources.ResourcePolicy.from_env()
@@ -127,6 +140,11 @@ class Supervisor:
         self.reconciled = False
         self.next_keepalive = 0.0
         self.next_lease = 0.0
+        # CC LOT 1 : dernier état connu du Trusted Core (jamais « oublié » sur une erreur de lecture).
+        self.control_poll_s = max(0.5, float(control_poll_s))
+        self.next_control = 0.0
+        self.control_supported = True
+        self.system: dict[str, Any] = {}
         self._stop = threading.Event()
         self.tasks_dir = os.path.join(runtime_dir(), "tasks")
         self.logs_dir = os.path.join(runtime_dir(), "logs")
@@ -299,6 +317,11 @@ class Supervisor:
         if rc in (W_USAGE, W_CONFIG):
             self._send_final_error(tid, held["attempt"], "crash", f"worker refusé au démarrage (code {rc})")
             return
+        if self.emergency_stop:
+            # STOP SOULBAH : aucune reprise locale ; le serveur (keepalive → stop) fait oublier la tâche.
+            log.warning("Worker %s mort pendant le STOP SOULBAH (code %s) — aucune reprise locale", tid[:8], rc)
+            self.next_keepalive = 0.0
+            return
         count = self.restarts.get(tid, 0)
         if count < MAX_LOCAL_RESTARTS:
             self.restarts[tid] = count + 1
@@ -401,6 +424,81 @@ class Supervisor:
                     self.spawn(h["spec"], resume_actions=self._resume_actions(tid, h["attempt"]),
                                answer=str(fresh[-1]["answer"]))
 
+    # --- ordres du Trusted Core (CC LOT 1) --------------------------------------------------------
+    @property
+    def emergency_stop(self) -> bool:
+        return self.system.get("emergency_stop") is True
+
+    def stop_all_workers(self, reason: str) -> int:
+        """Tue l'arbre de chaque worker vivant (Job Object) ; la tâche est oubliée (stop serveur)."""
+        n = 0
+        for w in list(self.workers.values()):
+            if w.proc.poll() is not None:
+                continue
+            w.stop_requested = True
+            self.kill(w, reason)
+            n += 1
+        return n
+
+    def _maybe_poll_control(self) -> None:
+        """Lecture des ordres si elle est due : toutes les 2 s ; toutes les 30 s après un 404 (nouvel essai)."""
+        now = self._now()
+        if now >= self.next_control:
+            self.poll_control()
+            self.next_control = now + (self.control_poll_s if self.control_supported else CONTROL_REPROBE_S)
+
+    @staticmethod
+    def _valid_control(data: Any) -> bool:
+        """Réponse exploitable : champs du Trusted Core présents et typés (sinon : illisible, dernier état gardé)."""
+        return (isinstance(data, dict) and isinstance(data.get("emergency_stop"), bool)
+                and isinstance(data.get("safe_mode"), bool) and isinstance(data.get("computer_control"), bool)
+                and isinstance(data.get("state_version"), int) and not isinstance(data.get("state_version"), bool))
+
+    def poll_control(self) -> None:
+        """Lit l'état du Trusted Core et l'applique (voir le point 7 de l'en-tête)."""
+        outcome, detail, data, _status = self.client.control()
+        if outcome == NOT_FOUND:
+            # Serveur antérieur au Trusted Core, ou mandataire qui répond 404 : on réessaie périodiquement ; un
+            # STOP déjà connu reste appliqué (jamais levé par une absence de réponse).
+            if self.control_supported:
+                log.warning("Serveur sans ordres du Trusted Core (404 sur runtime/control) — arrêt par le keepalive, "
+                            "nouvel essai toutes les %d s%s", int(CONTROL_REPROBE_S),
+                            " ; STOP SOULBAH maintenu" if self.emergency_stop else "")
+            self.control_supported = False
+            return
+        if outcome != OK or not self._valid_control(data):
+            if self.emergency_stop:
+                log.warning("Ordres du Trusted Core illisibles (%s) — STOP SOULBAH maintenu (dernier état connu)",
+                            detail if outcome != OK else "réponse incomplète")
+            return
+        if not self.control_supported:
+            log.info("Ordres du Trusted Core de nouveau disponibles (runtime/control)")
+            self.control_supported = True
+        prev = self.system
+        self.system = {k: data.get(k) for k in ("emergency_stop", "emergency_stop_reason", "safe_mode",
+                                                 "safe_mode_reason", "computer_control", "state_version")}
+        changed = prev.get("state_version") != self.system.get("state_version")
+        if self.emergency_stop:
+            why = str(self.system.get("emergency_stop_reason") or "sans raison")[:300]
+            if not prev.get("emergency_stop"):
+                log.error("■ STOP SOULBAH : %s — arrêt immédiat de tous les workers, aucun nouveau bail", why)
+            t0 = time.monotonic()
+            killed = self.stop_all_workers(f"STOP SOULBAH : {why}")
+            if killed:
+                log.error("■ STOP SOULBAH : %d worker(s) arrêté(s) en %.2f s", killed, time.monotonic() - t0)
+            if self.journal.held():
+                self.next_keepalive = 0.0  # tâches détenues sans worker (attente humaine) : le serveur dit « stop »
+            return
+        if prev.get("emergency_stop"):
+            log.warning("STOP SOULBAH levé — les baux reprennent")
+        if changed and (self.system.get("safe_mode") is True or self.system.get("computer_control") is False):
+            if self.system.get("safe_mode") is True and not prev.get("safe_mode"):
+                log.warning("SAFE MODE : %s — les tâches au-dessus de L0 s'arrêtent",
+                            str(self.system.get("safe_mode_reason") or "sans raison")[:300])
+            if self.system.get("computer_control") is False and prev.get("computer_control") is not False:
+                log.warning("Contrôle de l'ordinateur coupé — les tâches qui pilotent le bureau s'arrêtent")
+            self.next_keepalive = 0.0  # le serveur arrête lui-même les tâches concernées (keepalive → stop)
+
     def resources(self) -> dict[str, Any]:
         """État mémoire du PC et slots permis maintenant (V3 LOT 6) — envoyé au serveur."""
         try:
@@ -421,6 +519,8 @@ class Supervisor:
     def lease(self) -> int:
         if self.stopping or not self.reconciled:
             return 0
+        if self.emergency_stop:
+            return 0  # CC LOT 1 : aucun bail demandé pendant STOP SOULBAH (le serveur n'en donnerait pas)
         if self.journal.outbox_count() > 0:
             return 0  # §9.9 : une écriture attend (base injoignable / final non accepté)
         slots = self.max_slots - len(self.journal.held())
@@ -463,10 +563,13 @@ class Supervisor:
 
     def tick(self) -> None:
         now = self._now()
+        # Ordres du Trusted Core lus EN PREMIER : un STOP n'attend ni la file d'envoi ni le keepalive.
+        self._maybe_poll_control()
         self.client.flush_outbox()
         self.reap()
         if not self.reconciled:
             self.reconcile()
+        self._maybe_poll_control()
         if now >= self.next_keepalive:
             self.keepalive()
             self.next_keepalive = now + max(2.0, self.lease_seconds / 3.0)

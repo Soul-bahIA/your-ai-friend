@@ -10,7 +10,9 @@
     "start:prod": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:pg": "vitest run test/integration --no-file-parallelism"
+    "test:pg": "vitest run test/integration --no-file-parallelism",
+    "admin:bootstrap": "tsx src/cli/adminBootstrap.ts",
+    "proof:cc01": "tsx test/e2e/ccLot1Proof.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.3.0",

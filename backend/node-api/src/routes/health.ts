@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { pool } from "../db.js";
 import { config } from "../config.js";
 import { requireUser } from "../auth.js";
-import { iaHeaders } from "../clients/iaClient.js";
+import { iaHeadersWithPolicy } from "../clients/iaClient.js";
 
 export async function healthRoutes(app: FastifyInstance): Promise<void> {
   // Liveness simple (ne dépend d'aucun service externe) — publique (healthcheck docker).
@@ -25,7 +25,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
 
       try {
         const r = await fetch(`${config.iaServiceUrl}/health`, {
-          headers: iaHeaders(),
+          headers: await iaHeadersWithPolicy(),
           signal: AbortSignal.timeout(3_000),
         });
         checks.python_ia = r.ok ? "ok" : "down";

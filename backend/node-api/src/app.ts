@@ -38,6 +38,8 @@ import { artifactRoutes } from "./v2/routes/artifacts.js";
 import { capabilityRoutes } from "./v2/routes/capabilities.js";
 import { chatHistoryRoutes } from "./routes/chatHistory.js";
 import { resourceRoutes } from "./v2/routes/resources.js";
+import { adminRoutes } from "./routes/admin.js";
+import { refuseAgentOnAdminPaths } from "./trustedCore/requireAdmin.js";
 
 /** Erreurs : 4xx → message explicite ; 5xx → message générique (détail journalisé uniquement). */
 export function errorHandler(err: FastifyError & { code?: string }, request: FastifyRequest, reply: FastifyReply) {
@@ -101,9 +103,15 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
     requestStore.run(request, done);
   });
 
+  // CC LOT 1 (Trusted Core) : une clé agent n'approche jamais l'administration, même une route inconnue.
+  app.addHook("onRequest", refuseAgentOnAdminPaths);
+
   // --- CORS : liste blanche (CORS_ORIGINS) ---
+  // Méthodes explicites : le défaut de @fastify/cors (GET, HEAD, POST) bloquait au pré-vol du navigateur toute
+  // requête PATCH ou DELETE (interrupteurs, garde-fous, rôles, fermeture de session d'administration…).
   await app.register(cors, {
     origin: (origin, cb) => cb(null, isOriginAllowed(origin, config.corsOrigins)),
+    methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
   });
 
   // --- Limitation de débit (les routes coûteuses fixent leur propre limite, plus stricte) ---
@@ -175,6 +183,9 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   await app.register(chatHistoryRoutes);
   // V3 LOT 6 : Resource Manager (agents logiques, mémoire des PC, files d'inférence).
   await app.register(resourceRoutes);
+  // CC LOT 1 : Trusted Core — identité d'administration (TOTP local, sessions), état du système (STOP SOULBAH,
+  // SAFE MODE, interrupteurs maîtres), santé, garde-fous, rôles. Jamais accessible à une clé agent.
+  await app.register(adminRoutes);
 
   return app;
 }

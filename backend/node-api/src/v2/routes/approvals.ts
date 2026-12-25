@@ -10,6 +10,11 @@
 //   GET  /api/v2/audit               (JWT)        dernières entrées de l'utilisateur
 //
 // Chaque décision est auditée dans la même transaction (soulbah.audit_logs).
+//
+// CC LOT 1 (Trusted Core) : le plafond de l'utilisateur vient de soulbah.user_settings.max_security_level (L2
+// par défaut, plus de « L3 » codé en dur) et celui de la mission de soulbah.sessions ; STOP SOULBAH, SAFE MODE
+// et l'interrupteur « contrôle de l'ordinateur » s'appliquent à chaque étape : demande (decide), approbation
+// (423), remise du jeton (statut « blocked », sans jeton) et vérification du jeton (ok: false).
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { pool, withTransaction, type Queryable } from "../../db.js";
 import { requireAgentKey, requireUser } from "../../auth.js";
@@ -17,9 +22,11 @@ import { TOOL_BY_TYPE } from "../../lib/agentSteps.js";
 import { isPlainObject, isUuid, sanitizeLimit, unknownKeys } from "../../lib/sanitize.js";
 import { audit, listAudit, userActor, verifyChain } from "../audit.js";
 import { createApprovalToken, payloadSha256, tokenHash, verifyApprovalToken } from "../security/approvals.js";
-import { decide, isSecurityLevel } from "../security/policy.js";
+import { COMPUTER_CONTROL_REFUSAL, EMERGENCY_STOP_REFUSAL, SAFE_MODE_REFUSAL, decide, isSecurityLevel } from "../security/policy.js";
 import { redactSecrets } from "../security/redactSecrets.js";
+import { userMaxSecurityLevel } from "../security/userCeiling.js";
 import { getTask, transitionTask } from "../tasks/repo.js";
+import { getSystemState, type SystemState } from "../../trustedCore/systemState.js";
 
 const APPROVAL_STATUSES = ["pending", "approved", "denied", "expired", "revoked"] as const;
 type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
@@ -93,6 +100,31 @@ function badRequest(reply: FastifyReply, error: string) {
   return reply.status(400).send({ error });
 }
 
+export type StateBlock = { code: "emergency_stop" | "safe_mode" | "computer_control"; message: string };
+
+/**
+ * Une action L2/L3 (toute demande d'approbation) bloquée par l'état du système : STOP SOULBAH, SAFE MODE (tout
+ * ce qui dépasse L0), ou outil qui prend la main sur le bureau quand le contrôle de l'ordinateur est coupé.
+ */
+export function stateBlock(state: Pick<SystemState, "emergency_stop" | "safe_mode" | "computer_control">, tool: unknown): StateBlock | null {
+  if (state.emergency_stop) return { code: "emergency_stop", message: EMERGENCY_STOP_REFUSAL };
+  if (state.safe_mode) return { code: "safe_mode", message: SAFE_MODE_REFUSAL };
+  if (!state.computer_control && typeof tool === "string" && TOOL_BY_TYPE.get(tool)?.requires_desktop_input) {
+    return { code: "computer_control", message: COMPUTER_CONTROL_REFUSAL };
+  }
+  return null;
+}
+
+/** Plafond de la mission d'une tâche V2 (null si aucune). */
+async function sessionCeiling(taskId: unknown, userId: string): Promise<string | null> {
+  if (!isUuid(taskId)) return null;
+  const { rows } = await pool.query(
+    "SELECT s.max_security_level FROM soulbah.tasks t JOIN soulbah.sessions s ON s.id = t.session_id WHERE t.id = $1 AND t.user_id = $2",
+    [taskId, userId],
+  );
+  return (rows[0]?.max_security_level as string | undefined) ?? null;
+}
+
 /**
  * LOT 9 : la tâche V2 qui attendait cette décision reprend UNE seule fois (WAITING → RUNNING,
  * CAS sur l'état) à l'approbation ; au refus elle passe BLOCKED (§9.4 « approbation refusée »).
@@ -140,8 +172,20 @@ export async function approvalRoutes(app: FastifyInstance): Promise<void> {
       ttl = Math.max(MIN_TTL_S, Math.min(MAX_TTL_S, Math.trunc(body.ttl_s)));
     }
 
-    // Politique : un outil interdit (deny-list, plafond) n'ouvre jamais de demande.
-    const policy = decide({ tool: body.tool, step: body.payload, userMaxLevel: "L3" });
+    // Politique : un outil interdit (deny-list, plafond utilisateur et mission, état du système) n'ouvre jamais
+    // de demande. CC LOT 1 : plafond lu en base (L2 par défaut), plus jamais « L3 » en dur.
+    const state = await getSystemState();
+    const userMax = await userMaxSecurityLevel(userId);
+    const missionMax = await sessionCeiling(body.v2_task_id, userId);
+    const policy = decide({
+      tool: body.tool,
+      step: body.payload,
+      userMaxLevel: userMax,
+      sessionMaxLevel: isSecurityLevel(missionMax) ? missionMax : null,
+      emergencyStop: state.emergency_stop,
+      safeMode: state.safe_mode,
+      computerControl: state.computer_control,
+    });
     if (policy.decision === "deny") {
       await audit({ userId, actor: `agent:${request.agentKeyId}`, action: "permission.refused", entity: "tool", data: { tool: body.tool, reason: policy.reason } }).catch(() => {});
       return reply.status(403).send({ error: "action refusée par la politique", reason: policy.reason });
@@ -209,7 +253,13 @@ export async function approvalRoutes(app: FastifyInstance): Promise<void> {
       decided_at: row.decided_at,
       reason: typeof row.scope?.reason === "string" ? row.scope.reason : null,
     };
-    if (row.status === "approved" && row.payload_sha256 && row.expires_at && !isExpired(row)) {
+    // CC LOT 1 : aucune remise de jeton pendant STOP / SAFE MODE / contrôle de l'ordinateur coupé.
+    const block = row.status === "approved" ? stateBlock(await getSystemState(), row.scope?.tool) : null;
+    if (block) {
+      out.status = "blocked";
+      out.reason = block.message;
+      out.blocked_by = block.code;
+    } else if (row.status === "approved" && row.payload_sha256 && row.expires_at && !isExpired(row)) {
       const token = createApprovalToken({ id: row.id, payloadSha256: row.payload_sha256, expiresAt: new Date(row.expires_at), level: row.security_level });
       // Le hash stocké doit correspondre : sinon le secret a changé ou la ligne a été altérée → révoquée.
       if (row.token_hash === tokenHash(token)) out.token = token;
@@ -235,6 +285,9 @@ export async function approvalRoutes(app: FastifyInstance): Promise<void> {
     if (isExpired(row)) return { ok: false, reason: "expired" };
     if (row.token_hash !== tokenHash(body.token)) return { ok: false, reason: "revoked" };
     if (row.payload_sha256 !== sha) return { ok: false, reason: "payload_mismatch" };
+    // CC LOT 1 : un jeton valide ne suffit plus si l'état du système l'interdit maintenant.
+    const block = stateBlock(await getSystemState(), row.scope?.tool);
+    if (block) return { ok: false, reason: block.code, detail: block.message };
     return { ok: true, approval_id: row.id, level: row.security_level };
   });
 
@@ -272,6 +325,9 @@ export async function approvalRoutes(app: FastifyInstance): Promise<void> {
     const current = await loadForUser(id, userId);
     if (!current) return reply.status(404).send({ error: "Demande introuvable" });
     if (current.status !== "pending") return reply.status(409).send({ error: `Demande déjà « ${current.status} »`, status: current.status });
+    // CC LOT 1 : aucune nouvelle autorisation pendant STOP / SAFE MODE (ni d'entrée bureau, contrôle coupé).
+    const block = stateBlock(await getSystemState(), current.scope?.tool);
+    if (block) return reply.status(423).send({ error: `Approbation impossible : ${block.message}`, blocked_by: block.code });
     if (current.payload_sha256 !== body.payload_sha256) {
       return reply.status(409).send({ error: "L'empreinte du payload affiché ne correspond pas à la demande", status: current.status });
     }

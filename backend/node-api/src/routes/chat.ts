@@ -8,6 +8,9 @@ import { validateChatAction, validateChatMessages } from "../lib/chatValidation.
 import { config } from "../config.js";
 import { knowledgeService } from "../services/knowledge/index.js";
 import { buildKnowledgeBlock, injectKnowledge, lastUserText, KB_MAX_ENTRIES, type KbSnippet } from "../lib/chatContext.js";
+import { cloudModelsAllowed, currentSettings } from "../lib/soulbahSettings.js";
+import { modelBudgetRefusal } from "../services/modelBudget.js";
+import { currentEffectivePolicy } from "../trustedCore/systemState.js";
 
 // Délais du flux de chat : connexion (jusqu'aux en-têtes) puis inactivité entre deux fragments.
 const CHAT_CONNECT_TIMEOUT_MS = 30_000;
@@ -184,13 +187,22 @@ export async function chatRoutes(app: FastifyInstance): Promise<void> {
     if (!checked.ok) return reply.status(400).send({ error: checked.error });
     const messages = checked.value;
 
-    // Fournisseur de chat résolu par configuration (plus lié à OpenAI en dur).
-    const chatProvider = resolveChatProvider();
+    // Fournisseur de chat résolu par configuration (plus lié à OpenAI en dur). CC LOT 1 : la politique effective
+    // du Trusted Core (interrupteurs Internet et IA externes) s'ajoute au mode de configuration.
+    const settings = currentSettings();
+    const policy = await currentEffectivePolicy(settings);
+    const chatProvider = resolveChatProvider(process.env, settings, { externalAi: policy.external_ai });
     if (!chatProvider) {
+      const closed = cloudModelsAllowed(settings) && !policy.external_ai;
       return reply.status(503).send({
-        error: "Aucun fournisseur de chat configuré (OPENAI_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY…).",
+        error: closed
+          ? "IA externes coupées par le Control Center et aucun modèle local de chat configuré (LOCAL_LLM_URL)."
+          : "Aucun fournisseur de chat configuré (OPENAI_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY…).",
       });
     }
+    // CC LOT 1 (défaut c) : budget quotidien de l'utilisateur vérifié avant l'appel de modèle.
+    const budgetRefusal = await modelBudgetRefusal({ userId });
+    if (budgetRefusal) return reply.status(402).send({ error: `Appel de modèle refusé : ${budgetRefusal}` });
 
     // 2. Contexte de la base de connaissances : top-k sous budget, données NON FIABLES (T8, §10)
     let knowledgeBlock = "";

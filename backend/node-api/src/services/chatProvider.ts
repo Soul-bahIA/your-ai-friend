@@ -67,9 +67,14 @@ const ORDER = ["openai", "gemini", "mistral", "deepseek", "xai", "qwen"];
  * CHAT_MODEL ne s'applique qu'au fournisseur explicitement choisi (CHAT_PROVIDER) :
  * en repli sur un autre fournisseur, on n'envoie jamais le modèle d'un autre éditeur.
  */
-export function resolveChatProvider(env: NodeJS.ProcessEnv = process.env, settings: Pick<SoulbahSettings, "mode" | "network"> & Partial<Pick<SoulbahSettings, "model_policy">> = currentSettings()): ChatProvider | null {
+export function resolveChatProvider(
+  env: NodeJS.ProcessEnv = process.env,
+  settings: Pick<SoulbahSettings, "mode" | "network"> & Partial<Pick<SoulbahSettings, "model_policy">> = currentSettings(),
+  opts: { externalAi?: boolean } = {},
+): ChatProvider | null {
   // V3 LOT 1 : hors HYBRID, seul le modèle local (LOCAL_LLM_URL) est autorisé.
-  const cloud = cloudModelsAllowed(settings);
+  // CC LOT 1 : interrupteur « IA externes » du Control Center fermé (politique effective) → modèle local seulement.
+  const cloud = cloudModelsAllowed(settings) && opts.externalAi !== false;
   const wanted = (env.CHAT_PROVIDER ?? "").toLowerCase();
   const chatModel = env.CHAT_MODEL || undefined;
 

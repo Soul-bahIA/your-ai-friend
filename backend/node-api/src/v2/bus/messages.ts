@@ -18,6 +18,7 @@ import { redactSecrets } from "../security/redactSecrets.js";
 import { evaluateAndApply } from "../evaluation/engine.js";
 import { getTask, transitionTask, type TaskRow } from "../tasks/repo.js";
 import { afterFailure, DEFAULT_ESCALATION_MS, retryBackoffMs, type FailureReason } from "../tasks/stateMachine.js";
+import { neutralizeReservedReason } from "../../trustedCore/systemState.js";
 
 export const MESSAGE_TYPES = ["TASK_REQUEST", "TASK_RESULT", "QUESTION", "BLOCKER", "EVIDENCE", "REVIEW_REQUEST", "REVIEW_RESULT", "ERROR", "KNOWLEDGE_FOUND"] as const;
 export type MessageType = (typeof MESSAGE_TYPES)[number];
@@ -88,7 +89,8 @@ export async function postMessage(q: Queryable, input: PostMessageInput): Promis
     }
     case "BLOCKER": {
       if (task.status !== "RUNNING" && task.status !== "WAITING") return { ok: false, status: 409, error: `blocage refusé : tâche ${task.status}` };
-      const reason = typeof payload.reason === "string" ? payload.reason.slice(0, 2000) : "blocage sans motif";
+      // CC LOT 1 : un motif réservé du Trusted Core (« STOP SOULBAH… ») n'est jamais repris tel quel d'un agent.
+      const reason = neutralizeReservedReason(typeof payload.reason === "string" ? payload.reason.slice(0, 2000) : "blocage sans motif");
       const t = await transitionTask(q, { task, to: "BLOCKED", set: { blocked_reason: reason, escalate_at: new Date(now.getTime() + DEFAULT_ESCALATION_MS) }, actor: input.actor, data: { message_id: messageId, reason } });
       if (!t) return { ok: false, status: 409, error: "tâche modifiée concurremment" };
       await audit({ ...base, action: "message.blocker", data: { reason } }, q);

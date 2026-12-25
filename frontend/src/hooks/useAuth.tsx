@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { supabase } from "@/integrations/supabase/client";
 import { sessionChanged } from "@/lib/authState";
 import { notifyServerLogout } from "@/lib/agentApi";
+import { endAdminSessionOnSignOut } from "@/lib/controlCenter";
 import { devLocalAuth, devLocalSession } from "@/lib/localAuth";
 import type { User, Session } from "@supabase/supabase-js";
 
@@ -74,6 +75,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   }, []);
 
   const signOut = useCallback(async () => {
+    // Control Center : la session d'administration ne survit jamais à la déconnexion de l'application.
+    await endAdminSessionOnSignOut();
     // Connexion locale : pas de compte Supabase à fermer ; la session locale reste active.
     if (devLocalAuth()) return;
     // Invalide d'abord le cache JWT du backend (S26) ; les erreurs sont ignorées.

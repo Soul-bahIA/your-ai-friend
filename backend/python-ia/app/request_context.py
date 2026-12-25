@@ -7,6 +7,7 @@ faits dans un thread y sont donc bien comptés.
 """
 from __future__ import annotations
 
+import json
 import time
 from contextvars import ContextVar, Token
 from typing import Any
@@ -15,8 +16,69 @@ DEADLINE_HEADER = "x-deadline-ms"
 USAGE_HEADER = "x-llm-usage"
 MAX_DEADLINE_MS = 3_600_000  # 1 h : au-delà, on borne
 
+# CC LOT 1 (Trusted Core) : politique effective envoyée par node-api sur CHAQUE appel
+# (x-soulbah-policy = {"internet": bool, "external_ai": bool} : mode de node ET interrupteurs maîtres du
+# Control Center). python-ia applique la plus restrictive de cette politique et de son propre mode.
+# En-tête absent (appel direct, tests) : mode du processus seul. En-tête illisible : tout fermé.
+POLICY_HEADER = "x-soulbah-policy"
+CLOSED_POLICY: dict[str, bool] = {"internet": False, "external_ai": False}
+MODE_ORDER = ("OFFLINE", "LOCAL_INTERNET", "HYBRID")  # du plus fermé au plus ouvert
+
 _deadline: ContextVar[float | None] = ContextVar("soulbah_deadline", default=None)
 _usage: ContextVar[list[dict[str, Any]] | None] = ContextVar("soulbah_llm_usage", default=None)
+_policy: ContextVar[dict[str, bool] | None] = ContextVar("soulbah_policy", default=None)
+
+
+def parse_policy(raw: str | None) -> dict[str, bool] | None:
+    """None si l'en-tête est absent ; politique fermée s'il est illisible (jamais d'ouverture par erreur).
+    Seul `true` (booléen JSON) ouvre ; IA externes exige aussi Internet."""
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return dict(CLOSED_POLICY)
+    if not isinstance(data, dict):
+        return dict(CLOSED_POLICY)
+    internet = data.get("internet") is True
+    return {"internet": internet, "external_ai": internet and data.get("external_ai") is True}
+
+
+def set_policy(policy: dict[str, bool] | None) -> Token:
+    return _policy.set(dict(policy) if policy is not None else None)
+
+
+def reset_policy(token: Token) -> None:
+    _policy.reset(token)
+
+
+def current_policy() -> dict[str, bool] | None:
+    return _policy.get()
+
+
+def mode_cap(policy: dict[str, bool] | None) -> str | None:
+    """Mode le plus ouvert permis par la politique (None = pas de limite)."""
+    if policy is None:
+        return None
+    if not policy.get("internet"):
+        return "OFFLINE"
+    if not policy.get("external_ai"):
+        return "LOCAL_INTERNET"
+    return "HYBRID"
+
+
+def capped_mode(mode: str, policy: dict[str, bool] | None) -> str:
+    """Le plus fermé du mode configuré et de la politique (jamais plus ouvert que le mode)."""
+    cap = mode_cap(policy)
+    if cap is None or mode not in MODE_ORDER:
+        return mode
+    return MODE_ORDER[min(MODE_ORDER.index(mode), MODE_ORDER.index(cap))]
+
+
+def external_ai_allowed_now() -> bool:
+    """IA externes permises pour la requête courante (politique absente : décidé par le mode seul)."""
+    policy = _policy.get()
+    return policy is None or policy.get("external_ai") is True
 
 
 def parse_deadline_ms(raw: str | None) -> int | None:

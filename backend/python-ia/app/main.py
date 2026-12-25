@@ -65,6 +65,9 @@ os.makedirs(MEDIA_DIR, exist_ok=True)
 #  - x-deadline-ms : budget restant (ms) de l'appelant -> délais LLM alignés.
 #  - x-llm-usage : en-tête de réponse JSON {calls,input_tokens,output_tokens,models}
 #    quand la requête a fait au moins un appel LLM (métrage, informatif).
+#  - x-soulbah-policy (CC LOT 1) : {"internet", "external_ai"} du Trusted Core ; plafonne le mode de la
+#    requête (config.soulbah_settings_now), retire les fournisseurs cloud du routage et, Internet coupé,
+#    fait refuser par NetworkGuard toute connexion d'Internet pendant la requête. Illisible → tout fermé.
 # ---------------------------------------------------------------------------
 TOKEN_HEADER = "x-ia-token"
 # Taille maximale d'un corps de requête (les captures base64 de /agent/evaluate
@@ -152,7 +155,12 @@ class ServiceGuardMiddleware:
                     ]
             await send(message)
 
+        # CC LOT 1 : politique du Trusted Core (Internet, IA externes) pour toute la requête ; Internet coupé →
+        # la garde réseau refuse aussi, au niveau des sockets, toute destination d'Internet pendant la requête.
+        policy = request_context.parse_policy(headers.get(request_context.POLICY_HEADER))
         tokens = request_context.begin_request(deadline_ms)
+        policy_token = request_context.set_policy(policy)
+        net_token = network_guard.set_context_offline(policy is not None and not policy["internet"])
         try:
             await self.app(scope, limited_receive, send_with_usage)
         except BodyTooLarge:
@@ -160,6 +168,8 @@ class ServiceGuardMiddleware:
             if not started:
                 await _send_json(send, 413, "Requête trop volumineuse")
         finally:
+            network_guard.reset_context(net_token)
+            request_context.reset_policy(policy_token)
             request_context.end_request(tokens)
 
 

@@ -1,9 +1,12 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { pool } from "../db.js";
 import { requireUser } from "../auth.js";
 import { analyzePerformance, ServiceError } from "../clients/iaClient.js";
 import { isPlainObject, isUuid } from "../lib/sanitize.js";
+import { logger } from "../lib/logger.js";
+import { currentSettings } from "../lib/soulbahSettings.js";
 import { logEvent } from "../services/logs.js";
+import { getSystemState } from "../trustedCore/systemState.js";
 import {
   GENERAL_GOAL,
   effectiveMemoryStatus,
@@ -18,6 +21,42 @@ import {
 // évalué (writeMemory, appelé depuis agentGoal.ts). Tout ce qui vient de l'évaluateur ou
 // de l'auto-amélioration est PROPOSÉ ; seule une action explicite de l'utilisateur
 // (POST/PATCH status='validated') valide une entrée (metadata.validated_by).
+//
+// CC LOT 1 (Trusted Core) :
+//  - interrupteur memory_write = false → toute écriture de mémoire est refusée (routes : 403 explicite ;
+//    écritures internes de l'évaluateur : ignorées et journalisées) ;
+//  - auto-amélioration (défaut b) : exige la configuration SOULBAH_SELF_IMPROVEMENT=true ET l'interrupteur
+//    system_state.self_improvement ≠ OFF (Control Center), sinon 403 explicite.
+
+export const MEMORY_WRITE_REFUSAL = "Écriture de mémoire désactivée par le Control Center (interrupteur memory_write)";
+
+/** L'interrupteur memory_write est-il ouvert ? (état illisible → non : fermé par prudence) */
+export async function memoryWriteAllowed(): Promise<boolean> {
+  try {
+    return (await getSystemState()).memory_write === true;
+  } catch {
+    return false;
+  }
+}
+
+async function refuseMemoryWrite(reply: FastifyReply): Promise<boolean> {
+  if (await memoryWriteAllowed()) return false;
+  await reply.status(403).send({ error: MEMORY_WRITE_REFUSAL, refused_by: "trusted_core" });
+  return true;
+}
+
+/** Raison du refus de l'auto-amélioration (configuration ET interrupteur du Control Center), ou null. */
+export async function selfImprovementRefusal(settings = currentSettings()): Promise<string | null> {
+  if (!settings.self_improvement) return "Auto-amélioration désactivée par la configuration (SOULBAH_SELF_IMPROVEMENT=false)";
+  let mode: string;
+  try {
+    mode = (await getSystemState()).self_improvement;
+  } catch {
+    return "Auto-amélioration refusée : état du Control Center illisible";
+  }
+  if (mode === "OFF") return "Auto-amélioration désactivée par le Control Center (interrupteur self_improvement = OFF)";
+  return null;
+}
 
 const CANDIDATES_LIMIT = 60;
 
@@ -61,12 +100,18 @@ export async function writeMemory(
   metadata: unknown = {},
   level: MemoryLevel = "workflow",
   status: MemoryStatus = "proposed",
-): Promise<void> {
+): Promise<boolean> {
+  // CC LOT 1 : mémoire gelée par le Control Center → rien n'est écrit (journalisé, jamais bloquant).
+  if (!(await memoryWriteAllowed())) {
+    logger.info({ userId, type, level }, "mémoire : écriture ignorée (interrupteur memory_write fermé)");
+    return false;
+  }
   await pool.query(
     `INSERT INTO agent_memory (user_id, type, goal, content, metadata, level, status)
      VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)`,
     [userId, type, goal.slice(0, 2000), content.slice(0, 10_000), JSON.stringify(metadata), level, status],
   );
+  return true;
 }
 
 /** Métadonnées fournies par un client : objet borné, sans les champs de validation (posés par le serveur). */
@@ -129,6 +174,7 @@ export async function agentMemoryRoutes(app: FastifyInstance): Promise<void> {
     if (body.status !== undefined && !STATUSES.includes(body.status)) return reply.status(400).send({ error: "status invalide" });
     const metadata = clientMetadata(body.metadata);
     if (metadata === null) return reply.status(400).send({ error: "metadata invalide (objet ≤ 10 Ko)" });
+    if (await refuseMemoryWrite(reply)) return;
     const status = body.status ?? "proposed";
     // Valider à la création est une action EXPLICITE de l'utilisateur : tracée.
     if (status === "validated") Object.assign(metadata, { validated_by: userId, validated_at: new Date().toISOString() });
@@ -148,6 +194,7 @@ export async function agentMemoryRoutes(app: FastifyInstance): Promise<void> {
     if (!status || !STATUSES.includes(status)) {
       return reply.status(400).send({ error: "status valide requis (proposed|validated|rejected)" });
     }
+    if (await refuseMemoryWrite(reply)) return;
     const metaExpr =
       status === "validated"
         ? `COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('validated_by', $4::text, 'validated_at', now())`
@@ -167,6 +214,7 @@ export async function agentMemoryRoutes(app: FastifyInstance): Promise<void> {
     const userId = request.user!.id;
     const { id } = request.params as { id: string };
     if (!isUuid(id)) return reply.status(400).send({ error: "id invalide" });
+    if (await refuseMemoryWrite(reply)) return;
     const { rowCount } = await pool.query(
       "DELETE FROM agent_memory WHERE id = $1 AND user_id = $2",
       [id, userId],
@@ -178,6 +226,11 @@ export async function agentMemoryRoutes(app: FastifyInstance): Promise<void> {
   // --- Auto-amélioration : analyse les tâches récentes, propose des optimisations ---
   app.post("/api/agent/self-improve", { preHandler: requireUser, config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async (request, reply) => {
     const userId = request.user!.id;
+    // CC LOT 1 (défaut b) : configuration ET interrupteur du Control Center, vérifiés à CHAQUE appel.
+    const refusal = await selfImprovementRefusal();
+    if (refusal) return reply.status(403).send({ error: refusal, refused_by: "trusted_core" });
+    // Les suggestions sont rangées en mémoire : interrupteur memory_write exigé aussi.
+    if (await refuseMemoryWrite(reply)) return;
 
     // Runs simulés / à plan vide exclus : ils ne disent rien de l'exécution réelle.
     const { rows } = await pool.query(

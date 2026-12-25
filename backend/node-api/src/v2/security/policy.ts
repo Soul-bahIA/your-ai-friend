@@ -9,6 +9,12 @@
 //                                                 catalogue n'exige pas de confirmation ; sinon approve_each
 //   L3  irréversible                            → approve_each, payload complet, jamais en lot
 //   DENY chemins interdits (deny-list), outil inconnu, niveau au-dessus du plafond
+//
+// CC LOT 1 (Trusted Core) — l'état du système passe AVANT toute autre règle (après la deny-list) :
+//   STOP SOULBAH                → tout refusé, même L0 ;
+//   SAFE MODE                   → tout outil au-dessus de L0 refusé (« SAFE MODE : écriture refusée ») ;
+//   contrôle de l'ordinateur coupé → outils requires_desktop_input refusés.
+// Ni un grant, ni une approbation, ni le plafond ne lèvent ces refus.
 import { PATH_KEYS, PATH_LIST_KEYS, TOOL_BY_TYPE } from "../../lib/agentSteps.js";
 import type { SecurityLevel } from "../../lib/toolCatalog.js";
 
@@ -34,7 +40,17 @@ export interface PolicyInput {
   sessionApproved?: boolean;
   grants?: readonly Grant[];
   now?: Date;
+  /** CC LOT 1 : STOP SOULBAH actif (system_state.emergency_stop) → tout refusé. */
+  emergencyStop?: boolean;
+  /** CC LOT 1 : SAFE MODE (system_state.safe_mode) → tout outil au-dessus de L0 refusé. */
+  safeMode?: boolean;
+  /** CC LOT 1 : interrupteur system_state.computer_control ; false → outils requires_desktop_input refusés. */
+  computerControl?: boolean;
 }
+
+export const SAFE_MODE_REFUSAL = "SAFE MODE : écriture refusée";
+export const EMERGENCY_STOP_REFUSAL = "STOP SOULBAH actif : aucune action d'agent";
+export const COMPUTER_CONTROL_REFUSAL = "contrôle de l'ordinateur coupé (Control Center) : souris, clavier et fenêtres refusés";
 
 export interface PolicyResult {
   decision: Decision;
@@ -127,6 +143,15 @@ export function decide(input: PolicyInput): PolicyResult {
     return { decision: "deny", level: "DENY", reason: `chemin interdit — ${denial}`, requiresDesktopInput, requiresPayload: false };
   }
   const level = manifest.security_level;
+  if (input.emergencyStop) {
+    return { decision: "deny", level, reason: EMERGENCY_STOP_REFUSAL, requiresDesktopInput, requiresPayload: level === "L3" };
+  }
+  if (input.safeMode && level !== "L0") {
+    return { decision: "deny", level, reason: SAFE_MODE_REFUSAL, requiresDesktopInput, requiresPayload: level === "L3" };
+  }
+  if (input.computerControl === false && requiresDesktopInput) {
+    return { decision: "deny", level, reason: COMPUTER_CONTROL_REFUSAL, requiresDesktopInput, requiresPayload: level === "L3" };
+  }
   const cap = minLevel(input.userMaxLevel ?? "L2", input.sessionMaxLevel);
   if (levelRank(level) > levelRank(cap)) {
     return {

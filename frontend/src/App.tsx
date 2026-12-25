@@ -19,6 +19,7 @@ const Settings = lazy(() => import("./pages/Settings"));
 const Security = lazy(() => import("./pages/Security"));
 const Video = lazy(() => import("./pages/Video"));
 const Automation = lazy(() => import("./pages/Automation"));
+const ControlCenter = lazy(() => import("./pages/ControlCenter"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 
 const queryClient = new QueryClient();
@@ -50,6 +51,7 @@ const App = () => (
             <Route path="/security" element={<ProtectedRoute><Security /></ProtectedRoute>} />
             <Route path="/video" element={<ProtectedRoute><Video /></ProtectedRoute>} />
             <Route path="/automation" element={<ProtectedRoute><Automation /></ProtectedRoute>} />
+            <Route path="/control-center" element={<ProtectedRoute><ControlCenter /></ProtectedRoute>} />
             <Route path="*" element={<NotFound />} />
           </Routes>
           </Suspense>

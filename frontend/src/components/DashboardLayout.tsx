@@ -6,6 +6,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import Sidebar from "./Sidebar";
 import CommandBar from "./CommandBar";
 import ModeBadge from "./ModeBadge";
+import SystemBanner from "./SystemBanner";
 
 const DashboardLayout = ({ children }: { children: ReactNode }) => {
   const isMobile = useIsMobile();
@@ -36,6 +37,7 @@ const DashboardLayout = ({ children }: { children: ReactNode }) => {
             </SheetContent>
           </Sheet>
           <main className="min-h-[calc(100vh-53px)]">
+            <SystemBanner />
             <div className={`bg-grid min-h-[calc(100vh-53px)] ${bottomPad}`}>
               {children}
             </div>
@@ -45,6 +47,7 @@ const DashboardLayout = ({ children }: { children: ReactNode }) => {
         <>
           <Sidebar />
           <main className="ml-64 min-h-screen">
+            <SystemBanner />
             <div className={`bg-grid min-h-screen ${bottomPad}`}>
               {children}
             </div>

@@ -46,13 +46,14 @@ import os
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from .. import request_context
 from .base import CompletionResult, LLMError, LLMProvider
 from .circuit import CircuitBreaker  # noqa: F401 — réexporté (compatibilité LOT 1)
 from .. import inference_gate, network_guard, soulbah_settings
 from ..config import soulbah_settings_now
-from .registry import BLOCKED_BY_MODE, build_providers
+from .registry import BLOCKED_BY_MODE, SPECS, build_providers
 from .usage import UsageMeter, estimate_cost, price_for
 
 logger = logging.getLogger("python-ia.llm")
@@ -125,6 +126,17 @@ OUTPUT_TOKEN_CAPS: dict[str, str] = {
     "vision": "LLM_MAX_OUTPUT_TOKENS_VISION",
     "cheap": "LLM_MAX_OUTPUT_TOKENS_CHEAP",
 }
+
+
+def _allowed_without_cloud(pid: str, provider: LLMProvider, settings: dict[str, Any]) -> bool:
+    """Fournisseur utilisable quand le cloud est refusé (OFFLINE / LOCAL_INTERNET) : jamais un fournisseur cloud ;
+    un « modèle local » seulement si son hôte est réellement local (même règle que le registre)."""
+    if pid in SPECS:
+        return False
+    url = getattr(provider, "base_url", None)
+    if pid.startswith("local") and isinstance(url, str) and url:
+        return soulbah_settings.is_local_endpoint(settings, urlsplit(url).hostname or "")
+    return True
 
 
 @dataclass
@@ -262,6 +274,22 @@ class Orchestrator:
 
     def plan_hops(self, task: str, override: str | None, needs_vision: bool) -> list[Hop]:
         provs = self._providers_map()
+        # CC LOT 1 : la politique du Trusted Core (x-soulbah-policy) plafonne le mode de CETTE requête. Le registre
+        # est celui du processus ; on retire ici, par requête, les fournisseurs cloud ET les « modèles locaux »
+        # dont l'hôte n'est pas local (LOCAL_LLM_URL vers une machine d'Internet), comme le fait le registre
+        # quand le processus lui-même n'est pas en HYBRID.
+        capped = soulbah_settings_now()
+        if request_context.current_policy() is not None and not soulbah_settings.cloud_models_allowed(capped):
+            kept = {p: v for p, v in provs.items() if _allowed_without_cloud(p, v, capped)}
+            if len(kept) != len(provs):
+                provs = kept
+                if not provs:
+                    raise LLMError(
+                        503,
+                        "IA externes coupées par le Control Center et aucun modèle local disponible "
+                        "(LOCAL_LLM_URL).",
+                        kind="external_ai_disabled",
+                    )
         if not provs and BLOCKED_BY_MODE:
             mode = soulbah_settings_now()["mode"]
             raise LLMError(
@@ -279,6 +307,9 @@ class Orchestrator:
             )
         override = (override or "").strip().lower() or None
         if override:
+            if override in SPECS and not request_context.external_ai_allowed_now():
+                raise LLMError(403, "Fournisseur d'IA imposé refusé : IA externes coupées par le Control Center.",
+                               kind="external_ai_disabled")
             if override not in self.allowed_overrides():
                 raise LLMError(400, "Fournisseur d'IA imposé non autorisé.", kind="override_forbidden")
             if override not in provs:
@@ -303,7 +334,7 @@ class Orchestrator:
             else:
                 order = local + cloud_order  # V3 : local prioritaire (mission §8, mode HYBRID)
             if not order:
-                order = [p for p in [primary] if p]
+                order = [p for p in [primary] if p and p in provs]
 
         profile = self.profile_for(task)
         default_effort = (os.getenv("LLM_EFFORT_DEFAULT", "") or "").strip().lower() or None

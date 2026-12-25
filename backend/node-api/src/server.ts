@@ -21,7 +21,7 @@ import { currentSettings } from "./lib/soulbahSettings.js";
 const app = await buildApp({
   logger: {
     redact: {
-      paths: ['req.headers.authorization', 'req.headers["x-agent-key"]', 'req.headers["x-ia-token"]', 'req.headers.cookie'],
+      paths: ['req.headers.authorization', 'req.headers["x-agent-key"]', 'req.headers["x-ia-token"]', 'req.headers["x-admin-session"]', 'req.headers.cookie'],
       censor: SECRET_LABEL,
     },
   },

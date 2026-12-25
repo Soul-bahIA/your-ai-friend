@@ -9,6 +9,19 @@
 //              transaction (SAVEPOINT par tâche : un conflit saute la tâche, n'annule rien d'autre).
 //  - keepalive() : prolonge les baux d'un runtime, renvoie l'ordre de contrôle par tâche et les
 //              messages / réponses en attente.
+//
+// CC LOT 1 (Trusted Core) :
+//  - STOP SOULBAH : lease() ne donne AUCUN bail (rapport emergency_stop: true) ; keepalive() renvoie « stop »
+//    pour toutes les tâches ; tick() ne promeut, ne relance ni n'escalade rien (tout est gelé) ; les tâches en
+//    cours sont passées BLOCKED avec la raison « STOP SOULBAH : … » et reprennent (READY) à la levée ;
+//  - SAFE MODE : seules les tâches L0 reçoivent un bail ; les tâches au-dessus de L0 en cours reçoivent « stop » ;
+//  - contrôle de l'ordinateur coupé : aucune tâche qui pilote le bureau ne reçoit de bail, celles en cours
+//    reçoivent « stop » ;
+//  - budgets : aucune tâche d'une mission à court de budget (ni d'un utilisateur à court de budget quotidien)
+//    ne reçoit de bail ; elle reste READY avec waiting_reason « budget épuisé … » ;
+//  - plafond remis au runtime = min(mission, utilisateur) (L0 en SAFE MODE) ;
+//  - l'agent créé au bail enregistre la version réelle du rôle (registre agent_definitions, sinon
+//    shared/roles/roles.json) et ses definition_id / version_id (DB LOT 3).
 import type pg from "pg";
 import { pool, withTransaction } from "../../db.js";
 import { config } from "../../config.js";
@@ -20,6 +33,19 @@ import { afterFailure, DEFAULT_ESCALATION_MS, LEASED_STATUSES, retryBackoffMs } 
 import { effectiveMaxParallel, grantableSlots } from "./parallelism.js";
 import { P1_ROLES } from "../evaluation/reviewer.js";
 import { memoryCap } from "../resources/resourceManager.js";
+import { ROLE_BY_NAME } from "../planner/roles.js";
+import { effectiveCeiling, userMaxSecurityLevel } from "../security/userCeiling.js";
+import { DAILY_BUDGET_REASON, SESSION_BUDGET_REASON, dailyBudgetExhaustedSql, sessionBudgetExhaustedSql } from "../../services/modelBudget.js";
+import {
+  DESKTOP_INPUT_TYPES,
+  desktopTaskSql,
+  getSystemState,
+  pauseLeasedTasks,
+  pauseReason,
+  readSystemState,
+  type PauseKind,
+  type SystemState,
+} from "../../trustedCore/systemState.js";
 
 export const SCHEDULER_LOCK_KEY = 0x53_42_53_43; // « SBSC »
 export const SYSTEM_SCHEDULER = "system:scheduler";
@@ -34,6 +60,14 @@ export interface TickReport {
   reaped: number;
   leasesReleased: number;
   sessionsClosed: number;
+  /** CC LOT 1 : STOP SOULBAH actif, rien n'a été promu, relancé ni escaladé. */
+  stopped?: boolean;
+}
+
+/** Dernier passage réussi du scheduler (tableau de santé, CC LOT 1). */
+let lastTick: { at: Date; report: TickReport } | null = null;
+export function schedulerHeartbeat(): { at: Date; report: TickReport } | null {
+  return lastTick;
 }
 
 const LEASED_SQL = LEASED_STATUSES.map((s) => `'${s}'`).join(", ");
@@ -60,6 +94,14 @@ export async function tick(opts: TickOptions = {}): Promise<TickReport> {
       : await client.query("SELECT pg_advisory_xact_lock($1), true AS locked", [SCHEDULER_LOCK_KEY]);
     const report: TickReport = { locked: lock.rows[0]?.locked === true, ready: 0, blocked: 0, retried: 0, escalated: 0, reaped: 0, leasesReleased: 0, sessionsClosed: 0 };
     if (!report.locked) return report;
+
+    // CC LOT 1 : STOP SOULBAH → tout est gelé (aucune promotion, reprise, escalade ni récupération de bail).
+    const state = await readSystemState(client);
+    if (state.emergency_stop) {
+      report.stopped = true;
+      lastTick = { at: now, report };
+      return report;
+    }
 
     // Ressources dont le bail est échu ou dont le détenteur n'a plus de bail.
     const released = await client.query(
@@ -139,6 +181,7 @@ export async function tick(opts: TickOptions = {}): Promise<TickReport> {
       const session = await getSession(client, s.user_id, s.id, true);
       if (session && (await closeSessionIfDone(client, session, SYSTEM_SCHEDULER))) report.sessionsClosed++;
     }
+    lastTick = { at: now, report };
     return report;
   });
 }
@@ -176,6 +219,34 @@ export interface LeaseReport {
   skipped_resources: number;
   /** V3 LOT 6 : aucun bail car la mémoire du PC est critique. */
   memory_limited?: boolean;
+  /** CC LOT 1 : état du système au moment du bail. */
+  emergency_stop?: boolean;
+  safe_mode?: boolean;
+  computer_control?: boolean;
+  /** CC LOT 1 : aucun bail pour cause de budget quotidien épuisé (raison), sinon null. */
+  budget_exhausted?: string | null;
+}
+
+/** Version réelle d'un rôle : registre (agent_definitions + version courante), sinon shared/roles/roles.json. */
+export interface RoleVersion {
+  role_version: string;
+  definition_id: string | null;
+  version_id: string | null;
+}
+
+export async function resolveRoleVersion(q: Pick<pg.PoolClient, "query">, role: string): Promise<RoleVersion> {
+  const { rows } = await q.query(
+    `SELECT d.id AS definition_id, v.id AS version_id, v.version
+       FROM soulbah.agent_definitions d LEFT JOIN soulbah.agent_definition_versions v ON v.id = d.current_version_id
+      WHERE d.name = $1`,
+    [role],
+  );
+  const r = rows[0] as { definition_id: string; version_id: string | null; version: string | null } | undefined;
+  return {
+    role_version: r?.version ?? ROLE_BY_NAME.get(role)?.version ?? "1.0.0",
+    definition_id: r?.definition_id ?? null,
+    version_id: r?.version_id ?? null,
+  };
 }
 
 async function leasedCount(client: pg.PoolClient, where: string, values: unknown[]): Promise<number> {
@@ -209,10 +280,27 @@ export async function lease(req: LeaseRequest): Promise<LeaseReport> {
     await client.query("SELECT pg_advisory_xact_lock(hashtext('soulbah.lease:' || $1::text))", [req.userId]);
     const rt = await client.query("SELECT id, max_slots, status, capabilities->'live' AS live FROM soulbah.runtimes WHERE id = $1 AND user_id = $2", [req.runtimeId, req.userId]);
     if (rt.rows.length !== 1) throw new Error("runtime inconnu");
+    // CC LOT 1 : état du système lu dans CETTE transaction, verrou partagé : une activation de STOP attend la
+    // fin des baux en cours, et tout bail qui suit la voit (aucun bail ne passe entre les deux).
+    const state = await readSystemState(client, { lock: "share" });
     const us = await client.query("SELECT max_parallel_agents FROM soulbah.user_settings WHERE user_id = $1", [req.userId]);
     const maxParallel = effectiveMaxParallel({ global: config.maxParallelAgents, user: us.rows[0]?.max_parallel_agents ?? null, runtime: rt.rows[0].max_slots });
     const running = await leasedCount(client, "user_id = $1", [req.userId]);
-    const report: LeaseReport = { granted: [], max_parallel: maxParallel, running, skipped_resources: 0 };
+    const report: LeaseReport = {
+      granted: [],
+      max_parallel: maxParallel,
+      running,
+      skipped_resources: 0,
+      emergency_stop: state.emergency_stop,
+      safe_mode: state.safe_mode,
+      computer_control: state.computer_control,
+      budget_exhausted: null,
+    };
+    const touchRuntime = () => client.query("UPDATE soulbah.runtimes SET last_seen_at = now(), status = 'online', updated_at = now() WHERE id = $1", [req.runtimeId]);
+    if (state.emergency_stop) {
+      await touchRuntime();
+      return report;
+    }
     let grantable = grantableSlots(maxParallel, running, req.slots);
     // V3 LOT 6 : garde-fou du Resource Manager — mémoire critique (état récent) : aucun nouveau bail.
     if (grantable > 0 && memoryCap(rt.rows[0].live, now) === 0) {
@@ -221,14 +309,43 @@ export async function lease(req: LeaseRequest): Promise<LeaseReport> {
     }
     if (grantable === 0) return report;
 
+    // CC LOT 1 (défaut c) : budgets. Les tâches prêtes d'une mission (ou d'un utilisateur) à court de budget
+    // restent READY, avec la raison visible dans waiting_reason ; elles repartent dès que le budget le permet.
+    const daily = await client.query(`SELECT ${dailyBudgetExhaustedSql("$1::uuid")} AS exhausted`, [req.userId]);
+    if (daily.rows[0]?.exhausted === true) {
+      await client.query(
+        `UPDATE soulbah.tasks SET waiting_reason = $2 WHERE user_id = $1 AND status = 'READY' AND NOT (role = ANY($3::text[])) AND waiting_reason IS DISTINCT FROM $2`,
+        [req.userId, DAILY_BUDGET_REASON, P1_ROLES],
+      );
+      report.budget_exhausted = DAILY_BUDGET_REASON;
+      await touchRuntime();
+      return report;
+    }
+    await client.query(
+      `UPDATE soulbah.tasks t SET waiting_reason = $2 FROM soulbah.sessions s
+        WHERE s.id = t.session_id AND t.user_id = $1 AND t.status = 'READY' AND ${sessionBudgetExhaustedSql("s")}
+          AND t.waiting_reason IS DISTINCT FROM $2`,
+      [req.userId, SESSION_BUDGET_REASON],
+    );
+
+    const filters: string[] = [`NOT ${sessionBudgetExhaustedSql("s")}`];
+    const values: unknown[] = [req.userId, Math.max(grantable * 3, 6), P1_ROLES];
+    if (state.safe_mode) filters.push("t.security_level = 'L0'");
+    if (!state.computer_control) {
+      values.push(DESKTOP_INPUT_TYPES);
+      filters.push(`NOT ${desktopTaskSql("t", `$${values.length}`)}`);
+    }
     const candidates = await client.query(
       `SELECT ${TASK_COLS.split(",").map((c) => `t.${c.trim()}`).join(", ")}, s.max_parallel_agents AS session_cap, s.max_security_level
          FROM soulbah.tasks t JOIN soulbah.sessions s ON s.id = t.session_id
         WHERE t.user_id = $1 AND t.status = 'READY' AND s.status = 'RUNNING' AND NOT (t.role = ANY($3::text[]))
+          AND ${filters.join(" AND ")}
         ORDER BY t.priority ASC, t.created_at ASC
         FOR UPDATE OF t SKIP LOCKED LIMIT $2`,
-      [req.userId, Math.max(grantable * 3, 6), P1_ROLES],
+      values,
     );
+    const userMax = await userMaxSecurityLevel(req.userId, client);
+    const roleVersions = new Map<string, RoleVersion>();
     const owner = `runtime:${req.runtimeId}`;
     const expiresAt = new Date(now.getTime() + leaseMs);
     for (const row of candidates.rows as (TaskRow & { session_cap: number | null; max_security_level: string })[]) {
@@ -255,10 +372,16 @@ export async function lease(req: LeaseRequest): Promise<LeaseReport> {
           await client.query("ROLLBACK TO SAVEPOINT lease_task");
           continue;
         }
+        // CC LOT 1 (défaut d) : version réelle du rôle et définition du registre (DB LOT 3).
+        let rv = roleVersions.get(t.role);
+        if (!rv) {
+          rv = await resolveRoleVersion(client, t.role);
+          roleVersions.set(t.role, rv);
+        }
         await client.query(
-          `INSERT INTO soulbah.agents (session_id, user_id, role, runtime_id, status, current_task_id, name)
-           VALUES ($1, $2, $3, $4, 'BUSY', $5, $6)`,
-          [t.session_id, t.user_id, t.role, req.runtimeId, t.id, `${t.role}#${t.attempt}`],
+          `INSERT INTO soulbah.agents (session_id, user_id, role, role_version, definition_id, version_id, runtime_id, status, current_task_id, name)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'BUSY', $8, $9)`,
+          [t.session_id, t.user_id, t.role, rv.role_version, rv.definition_id, rv.version_id, req.runtimeId, t.id, `${t.role}#${t.attempt}`],
         );
         await client.query("RELEASE SAVEPOINT lease_task");
         report.granted.push({
@@ -275,7 +398,8 @@ export async function lease(req: LeaseRequest): Promise<LeaseReport> {
           simulated: t.simulated,
           lease_owner: owner,
           lease_expires_at: expiresAt,
-          max_security_level: row.max_security_level,
+          // Plafond remis au runtime : min(mission, utilisateur) ; L0 en SAFE MODE.
+          max_security_level: state.safe_mode ? "L0" : effectiveCeiling(row.max_security_level as never, userMax),
         });
         grantable--;
         report.running++;
@@ -284,7 +408,7 @@ export async function lease(req: LeaseRequest): Promise<LeaseReport> {
         logger.warn({ task: row.id, err: (e as Error).message }, "lease : tâche sautée");
       }
     }
-    await client.query("UPDATE soulbah.runtimes SET last_seen_at = now(), status = 'online', updated_at = now() WHERE id = $1", [req.runtimeId]);
+    await touchRuntime();
     return report;
   });
 }
@@ -296,11 +420,22 @@ export interface KeepaliveItem {
 export interface KeepaliveResult {
   task_id: string;
   status: string;
-  /** continue : poursuivre ; stop : arrêter (bail perdu, annulée, autre tentative) */
+  /** continue : poursuivre ; stop : arrêter (bail perdu, annulée, autre tentative, STOP / SAFE MODE) */
   control: "continue" | "stop";
   lease_expires_at: string | Date | null;
   answers: unknown[];
   messages: { id: string; type: string; payload: unknown; created_at: string | Date }[];
+  /** CC LOT 1 : motif d'arrêt imposé par l'état du système (STOP SOULBAH, SAFE MODE, contrôle coupé). */
+  stop_reason?: string;
+}
+
+/** Motifs de pause actifs dans l'état du système (du plus fort au plus faible). */
+function activePauseKinds(state: Pick<SystemState, "emergency_stop" | "safe_mode" | "computer_control">): PauseKind[] {
+  if (state.emergency_stop) return ["emergency_stop"];
+  const kinds: PauseKind[] = [];
+  if (state.safe_mode) kinds.push("safe_mode");
+  if (!state.computer_control) kinds.push("computer_control");
+  return kinds;
 }
 
 /** Prolonge les baux détenus par ce runtime et renvoie les ordres de contrôle. */
@@ -311,7 +446,35 @@ export async function keepalive(req: { runtimeId: string; userId: string; items:
   const expiresAt = new Date(now.getTime() + leaseMs);
   const out: KeepaliveResult[] = [];
   await pool.query("UPDATE soulbah.runtimes SET last_seen_at = now(), status = 'online', updated_at = now() WHERE id = $1 AND user_id = $2", [req.runtimeId, req.userId]);
+  // CC LOT 1 : l'état du système s'impose aux tâches de CE runtime (y compris un bail accordé juste avant
+  // l'activation) : arrêt propre (BLOCKED, raison explicite), puis ordre « stop ».
+  const state = await getSystemState();
+  const kinds = activePauseKinds(state);
+  const stopReasons = new Map<string, string>();
+  if (kinds.length && req.items.length) {
+    const ids = req.items.map((i) => i.task_id);
+    for (const kind of kinds) {
+      const why = kind === "emergency_stop" ? state.emergency_stop_reason : kind === "safe_mode" ? state.safe_mode_reason : null;
+      await withTransaction((client) => pauseLeasedTasks(client, kind, why, SYSTEM_SCHEDULER, { taskIds: ids, leaseOwner: owner }));
+    }
+    const { rows } = await pool.query("SELECT id, blocked_reason FROM soulbah.tasks WHERE id = ANY($1::uuid[]) AND user_id = $2 AND status = 'BLOCKED'", [ids, req.userId]);
+    for (const r of rows as { id: string; blocked_reason: string | null }[]) if (r.blocked_reason) stopReasons.set(r.id, r.blocked_reason);
+  }
   for (const item of req.items) {
+    if (state.emergency_stop) {
+      // STOP SOULBAH : « stop » pour TOUTES les tâches, sans prolonger aucun bail.
+      const cur = await pool.query("SELECT status FROM soulbah.tasks WHERE id = $1 AND user_id = $2", [item.task_id, req.userId]);
+      out.push({
+        task_id: item.task_id,
+        status: (cur.rows[0]?.status as string) ?? "unknown",
+        control: "stop",
+        lease_expires_at: null,
+        answers: [],
+        messages: [],
+        stop_reason: stopReasons.get(item.task_id) ?? pauseReason("emergency_stop", state.emergency_stop_reason),
+      });
+      continue;
+    }
     const { rows } = await pool.query(
       `UPDATE soulbah.tasks SET lease_expires_at = $3, updated_at = now()
         WHERE id = $1 AND user_id = $2 AND attempt = $4 AND lease_owner = $5 AND status IN (${LEASED_SQL})
@@ -320,7 +483,10 @@ export async function keepalive(req: { runtimeId: string; userId: string; items:
     );
     if (rows.length !== 1) {
       const cur = await pool.query("SELECT status FROM soulbah.tasks WHERE id = $1 AND user_id = $2", [item.task_id, req.userId]);
-      out.push({ task_id: item.task_id, status: (cur.rows[0]?.status as string) ?? "unknown", control: "stop", lease_expires_at: null, answers: [], messages: [] });
+      const stop: KeepaliveResult = { task_id: item.task_id, status: (cur.rows[0]?.status as string) ?? "unknown", control: "stop", lease_expires_at: null, answers: [], messages: [] };
+      const why = stopReasons.get(item.task_id);
+      if (why) stop.stop_reason = why;
+      out.push(stop);
       continue;
     }
     await pool.query("UPDATE soulbah.resource_leases SET expires_at = $2 WHERE holder_task_id = $1", [item.task_id, expiresAt]);

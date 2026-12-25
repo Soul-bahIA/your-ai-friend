@@ -16,6 +16,7 @@ import { knowledgeService } from "../knowledge/index.js";
 import type { KnowledgeEntry, Source } from "../knowledge/index.js";
 import { synthesizeKnowledge } from "../../clients/iaClient.js";
 import { getWebSearchProvider } from "./webSearch.js";
+import { currentEffectivePolicy } from "../../trustedCore/systemState.js";
 
 export const LLM_ONLY_SOURCE = "llm_synthesis";
 export const WEB_SYNTHESIS_SOURCE = "web_synthesis";
@@ -121,8 +122,9 @@ export class ResearchService {
       };
     }
 
-    // 3) Recherche externe (si un fournisseur est configuré).
-    const web = getWebSearchProvider();
+    // 3) Recherche externe (si un fournisseur est configuré ET si Internet est ouvert : CC LOT 1, interrupteur
+    //    du Control Center ; coupé → aucun appel web, synthèse locale seulement).
+    const web = getWebSearchProvider((await currentEffectivePolicy()).internet);
     const webResults = web.available ? await web.search(query, 6) : [];
     const webBacked = webResults.length > 0;
 

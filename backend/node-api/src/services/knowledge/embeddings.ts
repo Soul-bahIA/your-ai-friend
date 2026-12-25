@@ -3,6 +3,7 @@
 // null et la recherche retombe sur le plein-texte — la KB reste fonctionnelle.
 
 import { cloudModelsAllowed, currentSettings } from "../../lib/soulbahSettings.js";
+import { currentEffectivePolicy } from "../../trustedCore/systemState.js";
 
 const EMBED_MODEL = process.env.EMBEDDING_MODEL ?? "text-embedding-3-small";
 const EMBED_URL = process.env.EMBEDDING_URL ?? "https://api.openai.com/v1/embeddings";
@@ -13,6 +14,8 @@ export async function embed(text: string): Promise<number[] | null> {
   if (!cloudModelsAllowed(currentSettings())) return null;
   const key = process.env.OPENAI_API_KEY;
   if (!key || !text.trim()) return null;
+  // CC LOT 1 : interrupteurs Internet / IA externes du Control Center (état illisible → refus).
+  if (!(await currentEffectivePolicy()).external_ai) return null;
   try {
     const res = await fetch(EMBED_URL, {
       method: "POST",

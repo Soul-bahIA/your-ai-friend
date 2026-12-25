@@ -18,6 +18,8 @@ import { resolveMediaDir } from "../../lib/mediaDir.js";
 import { postMessage } from "../bus/messages.js";
 import { artifactPath } from "../routes/artifacts.js";
 import { TASK_COLS, getTask, transitionTask, type TaskRow } from "../tasks/repo.js";
+import { dailyBudgetExhaustedSql, sessionBudgetExhaustedSql, withModelContext } from "../../services/modelBudget.js";
+import { getSystemState, readSystemState } from "../../trustedCore/systemState.js";
 
 export const SYSTEM_WRITER = "p1:content_writer";
 const WRITER_LEASE_MS = 15 * 60 * 1000;
@@ -52,10 +54,14 @@ interface Claimed {
 
 async function claim(limit: number, now: Date): Promise<Claimed[]> {
   return withTransaction(async (client) => {
+    // CC LOT 1 : état relu DANS la transaction (FOR SHARE, sérialisé avec un STOP) : un STOP validé entre la
+    // vérification de runContentTasks et ce claim ne laisse démarrer aucune rédaction.
+    if ((await readSystemState(client, { lock: "share" })).emergency_stop) return [];
     const { rows } = await client.query(
       `SELECT ${TASK_COLS.split(",").map((c) => `t.${c.trim()}`).join(", ")}
          FROM soulbah.tasks t JOIN soulbah.sessions s ON s.id = t.session_id
         WHERE t.status = 'READY' AND t.role = 'content_writer' AND s.status = 'RUNNING'
+          AND NOT ${sessionBudgetExhaustedSql("s")} AND NOT ${dailyBudgetExhaustedSql("t.user_id")}
         ORDER BY t.priority, t.created_at FOR UPDATE OF t SKIP LOCKED LIMIT $1`,
       [limit],
     );
@@ -107,18 +113,27 @@ export interface ContentReport {
   started: number;
   completed: number;
   failed: number;
+  /** CC LOT 1 : STOP SOULBAH actif, aucune rédaction lancée. */
+  stopped?: boolean;
 }
 
 export async function runContentTasks(opts: { limit?: number; generate?: ContentGenerator; now?: Date; mediaDir?: string } = {}): Promise<ContentReport> {
   const now = opts.now ?? new Date();
   const generate = opts.generate ?? defaultGenerator;
   const mediaDir = opts.mediaDir ?? resolveMediaDir();
+  // CC LOT 1 : pendant STOP SOULBAH, P1 ne rédige rien (reprise après la levée).
+  if ((await getSystemState()).emergency_stop) return { started: 0, completed: 0, failed: 0, stopped: true };
   const claimed = await claim(Math.max(1, Math.min(20, opts.limit ?? 6)), now);
   const report: ContentReport = { started: claimed.length, completed: 0, failed: 0 };
   if (!claimed.length) return report;
   // Génération concurrente : les modules d'une formation sont rédigés en même temps.
   const settled = await Promise.allSettled(
-    claimed.map((c) => generate({ task: c.task, spec: isPlainObject(c.task.spec) ? c.task.spec : {}, inputs: c.inputs })),
+    claimed.map((c) =>
+      // CC LOT 1 (défaut c) : coût imputé à la mission (budget vérifié avant chaque appel de modèle).
+      withModelContext({ userId: c.task.user_id, sessionId: c.task.session_id, taskId: c.task.id }, () =>
+        generate({ task: c.task, spec: isPlainObject(c.task.spec) ? c.task.spec : {}, inputs: c.inputs }),
+      ),
+    ),
   );
   for (const [i, s] of settled.entries()) {
     const c = claimed[i];

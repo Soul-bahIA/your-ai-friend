@@ -12,6 +12,7 @@ import { TOOL_BY_TYPE } from "../../lib/agentSteps.js";
 import { isPlainObject } from "../../lib/sanitize.js";
 import { logger } from "../../lib/logger.js";
 import { audit } from "../audit.js";
+import { getSystemState } from "../../trustedCore/systemState.js";
 import type { Evidence } from "../evidence.js";
 import { redactSecrets } from "../security/redactSecrets.js";
 import { TASK_COLS, transitionTask, type TaskRow } from "../tasks/repo.js";
@@ -24,7 +25,8 @@ export const EVALUATION_TIMEOUT_MS = 60 * 60 * 1000;
 
 export interface RubricInput {
   rubric: string;
-  task: Pick<TaskRow, "id" | "title" | "role" | "security_level">;
+  /** user_id / session_id (CC LOT 1) : le coût du jugement est imputé à la mission (budgets). */
+  task: Pick<TaskRow, "id" | "title" | "role" | "security_level"> & Partial<Pick<TaskRow, "user_id" | "session_id">>;
   actions: ActionEvidence[];
   result: Record<string, unknown> | null;
 }
@@ -76,7 +78,7 @@ export async function judgeRubrics(
     if (c.type !== "llm_rubric") continue;
     const out = await judge({
       rubric: String(c.params.rubric),
-      task: { id: task.id, title: task.title, role: task.role, security_level: task.security_level },
+      task: { id: task.id, title: task.title, role: task.role, security_level: task.security_level, user_id: task.user_id, session_id: task.session_id },
       actions: redactSecrets(actions),
       result: task.result ? redactSecrets(task.result) : null,
     });
@@ -217,6 +219,8 @@ export interface RunReport {
   evaluated: number;
   waiting: number;
   errors: number;
+  /** CC LOT 1 : STOP SOULBAH actif → rien n'est évalué (aucun appel de juge). */
+  stopped?: boolean;
 }
 
 /**
@@ -229,6 +233,10 @@ export async function runEvaluations(opts: { limit?: number; judge?: RubricJudge
   const report: RunReport = { evaluated: 0, waiting: 0, errors: 0 };
   const seen: string[] = [];
   for (let i = 0; i < limit; i++) {
+    // CC LOT 1 : pendant STOP SOULBAH, aucune évaluation (appels de juge, transitions de tâches) ; relu à chaque
+    // tâche (un STOP arrivé pendant la boucle l'arrête). Lecture sans verrou : un appel de juge déjà parti finit
+    // (borné par son délai), mais rien de nouveau ne commence.
+    if ((await getSystemState()).emergency_stop) return { ...report, stopped: true };
     let picked: string | null = null;
     try {
       const outcome = await withTransaction(async (client) => {

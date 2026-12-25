@@ -128,12 +128,21 @@ class BraveProvider implements WebSearchProvider {
 
 let _provider: WebSearchProvider | null = null;
 
-/** Fournisseur de recherche web configuré (ou NullProvider si aucune clé). */
-export function getWebSearchProvider(): WebSearchProvider {
+/**
+ * Fournisseur de recherche web configuré (ou NullProvider si aucune clé). `effectiveInternet` (CC LOT 1) :
+ * politique effective du Trusted Core ; false → aucune recherche web, même avec une clé et un mode qui le
+ * permettrait (interrupteur Internet coupé par le Control Center).
+ */
+export function getWebSearchProvider(effectiveInternet?: boolean): WebSearchProvider {
   // V3 LOT 1 : en OFFLINE, aucune recherche web, même avec une clé (vérifié à chaque appel).
   if (!internetAllowed(currentSettings())) {
     const off = new NullProvider();
     off.reason = "recherche web désactivée en mode OFFLINE";
+    return off;
+  }
+  if (effectiveInternet === false) {
+    const off = new NullProvider();
+    off.reason = "recherche web désactivée : Internet coupé par le Control Center";
     return off;
   }
   if (_provider) return _provider;

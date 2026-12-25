@@ -20,6 +20,7 @@ vi.mock("../src/services/knowledge/embeddings.js", () => ({ embed: async () => n
 const { buildApp } = await import("../src/app");
 const { CHAT_SYSTEM_PROMPT } = await import("../src/routes/chat");
 const { knowledgeHash } = await import("../src/services/knowledge/index");
+const { invalidateSystemState } = await import("../src/trustedCore/systemState");
 
 const U = "22222222-2222-4222-8222-222222222222";
 const E = "77777777-7777-4777-8777-777777777777";
@@ -144,6 +145,9 @@ describe("routes chat / KB", () => {
     fakeDb.on(/FROM knowledge_base/, {
       rows: Array.from({ length: 12 }, (_, i) => ({ id: `k${i}`, user_id: U, title: `Fiche ${i}`, content: "c".repeat(4000), category: "note", tags: [] })),
     });
+    // CC LOT 1 : le chat cloud exige les interrupteurs Internet ET IA externes ouverts (Control Center).
+    fakeDb.on(/FROM soulbah\.system_state/, { rows: [{ internet_allowed: true, external_ai_allowed: true, version: 3 }] });
+    invalidateSystemState();
     try {
       const r = await app.inject({
         method: "POST",
@@ -159,6 +163,24 @@ describe("routes chat / KB", () => {
       expect(last.endsWith("parle-moi des fiches")).toBe(true);
       expect((last.match(/^\[\d+\] Fiche/gm) ?? []).length).toBeLessThanOrEqual(8);
       expect(last.length).toBeLessThan(13_500);
+    } finally {
+      vi.unstubAllGlobals();
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevKey;
+    }
+  });
+
+  it("CC LOT 1 : IA externes coupées (valeurs par défaut) → chat cloud refusé (503, message du Control Center), aucun appel", async () => {
+    const prevKey = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = "test-key";
+    const fetchMock = vi.fn(async () => new Response("data: [DONE]\n\n", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    invalidateSystemState();
+    try {
+      const r = await app.inject({ method: "POST", url: "/api/chat", headers: user, payload: { messages: [{ role: "user", content: "bonjour" }] } });
+      expect(r.statusCode).toBe(503);
+      expect(r.json().error).toContain("Control Center");
+      expect(fetchMock).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
       if (prevKey === undefined) delete process.env.OPENAI_API_KEY;

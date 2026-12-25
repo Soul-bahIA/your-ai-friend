@@ -40,6 +40,7 @@ NOT_FOUND = "not_found"  # 404 : serveur sans routes V2 (→ legacy_adapter)
 DEFINITIVE = frozenset({CONFLICT, GONE, REJECTED})
 _TIMEOUT_SHORT = 10
 _TIMEOUT_LONG = 20
+_TIMEOUT_CONTROL = 4  # CC LOT 1 : ordres du Trusted Core, lus toutes les 2 s
 _MAX_STRING = 4000
 _MAX_ITEMS = 50
 
@@ -154,6 +155,15 @@ class RuntimeClient(TaskClient):
         if resources:
             body["resources"] = resources
         return self._call("POST", "keepalive", body, _TIMEOUT_LONG)
+
+    def control(self) -> tuple[str, str, Any, int | None]:
+        """CC LOT 1 : GET control → (OK, …, {emergency_stop, emergency_stop_reason, safe_mode, safe_mode_reason,
+        computer_control, state_version}) ; NOT_FOUND (404 : serveur sans Trusted Core) ; 503 = état illisible
+        côté serveur (le superviseur garde alors le dernier état connu). Délai court : lue toutes les 2 s."""
+        outcome, detail, data, status = self._call("GET", "control", None, _TIMEOUT_CONTROL)
+        if status == 404:
+            return NOT_FOUND, detail, data, status
+        return outcome, detail, data, status
 
     def reconcile(self, tasks: list[dict[str, Any]]) -> tuple[str, str, Any, int | None]:
         body = {"runtime_id": self.runtime_id,

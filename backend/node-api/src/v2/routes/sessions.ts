@@ -12,6 +12,10 @@
 //   POST  /api/v2/tasks/:id/answer         réponse à une QUESTION (WAITING → RUNNING)
 //   POST  /api/v2/tasks/:id/retry          FAILED → READY (relance manuelle, auditée)
 //   POST  /api/v2/tasks/:id/cancel
+//
+// CC LOT 1 (Trusted Core) : le plafond d'une mission ne dépasse jamais celui de l'utilisateur
+// (user_settings.max_security_level, L2 par défaut) ; pendant STOP SOULBAH, rien ne (re)démarre : approbation,
+// reprise et relance sont refusées (423). Créer ou planifier une mission reste possible (rien ne s'exécute).
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { pool, withTransaction } from "../../db.js";
 import { requireUser } from "../../auth.js";
@@ -19,7 +23,9 @@ import { isPlainObject, isUuid, sanitizeLimit, unknownKeys } from "../../lib/san
 import { userActor } from "../audit.js";
 import { answerQuestion } from "../bus/messages.js";
 import { tick } from "../scheduler/scheduler.js";
-import { isSecurityLevel } from "../security/policy.js";
+import { isSecurityLevel, levelRank } from "../security/policy.js";
+import { userMaxSecurityLevel } from "../security/userCeiling.js";
+import { getSystemState } from "../../trustedCore/systemState.js";
 import { allowedDirsFor, applyPlan, draftPlan, MAX_LLM_PLAN_ATTEMPTS, repairContext } from "../planner/planner.js";
 import {
   approveSession,
@@ -37,6 +43,14 @@ import { logger } from "../../lib/logger.js";
 
 function bad(reply: FastifyReply, error: string) {
   return reply.status(400).send({ error });
+}
+
+/** CC LOT 1 : refus (423) si STOP SOULBAH est actif ; true si la réponse est partie. */
+async function refusedByStop(reply: FastifyReply, what: string): Promise<boolean> {
+  const state = await getSystemState();
+  if (!state.emergency_stop) return false;
+  await reply.status(423).send({ error: `STOP SOULBAH actif : ${what} refusée`, emergency_stop: true, reason: state.emergency_stop_reason });
+  return true;
 }
 
 /** Tick du scheduler déclenché par une action utilisateur (sans attendre l'intervalle). */
@@ -62,8 +76,14 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
     if (extra.length) return bad(reply, `champ(s) inconnu(s) : ${extra.join(", ").slice(0, 200)}`);
     const goal = typeof body.goal === "string" ? body.goal.trim() : "";
     if (!goal || goal.length > 4000) return bad(reply, "goal requis (1–4000 caractères)");
-    const level = body.max_security_level ?? "L2";
-    if (!isSecurityLevel(level)) return bad(reply, "max_security_level : L0 | L1 | L2 | L3 attendu");
+    // CC LOT 1 (défaut a) : plafond de l'utilisateur lu en base ; une mission ne le dépasse jamais.
+    const userMax = await userMaxSecurityLevel(userId);
+    const requested = body.max_security_level;
+    if (requested !== undefined && !isSecurityLevel(requested)) return bad(reply, "max_security_level : L0 | L1 | L2 | L3 attendu");
+    if (isSecurityLevel(requested) && levelRank(requested) > levelRank(userMax)) {
+      return reply.status(403).send({ error: `max_security_level ${requested} au-dessus de votre plafond (${userMax}, réglage utilisateur)`, user_max_security_level: userMax });
+    }
+    const level = isSecurityLevel(requested) ? requested : levelRank("L2") <= levelRank(userMax) ? "L2" : userMax;
     let maxParallel: number | null = null;
     if (body.max_parallel_agents !== undefined && body.max_parallel_agents !== null) {
       const v = body.max_parallel_agents;
@@ -190,6 +210,7 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
     const userId = request.user!.id;
     const { id } = request.params as { id: string };
     if (!isUuid(id)) return bad(reply, "id invalide");
+    if (await refusedByStop(reply, "approbation de mission")) return;
     const out = await withTransaction(async (client) => {
       const session = await getSession(client, userId, id, true);
       if (!session) return { status: 404 as const };
@@ -210,6 +231,7 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
       const userId = request.user!.id;
       const { id } = request.params as { id: string };
       if (!isUuid(id)) return bad(reply, "id invalide");
+      if (to === "RUNNING" && (await refusedByStop(reply, "reprise de mission"))) return;
       const out = await withTransaction(async (client) => {
         const session = await getSession(client, userId, id, true);
         if (!session) return { status: 404 as const };
@@ -308,6 +330,7 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
     const userId = request.user!.id;
     const { id } = request.params as { id: string };
     if (!isUuid(id)) return bad(reply, "id invalide");
+    if (await refusedByStop(reply, "relance de tâche")) return;
     const out = await withTransaction(async (client) => {
       const task = await getTask(client, id, userId);
       if (!task) return { status: 404 as const };

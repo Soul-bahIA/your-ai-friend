@@ -13,6 +13,8 @@ const PATTERNS: { re: RegExp; repl: string }[] = [
   { re: /\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}\b/g, repl: SECRET_LABEL }, // OpenAI / Anthropic
   { re: /\bsbk_[0-9a-f]{32,}\b/gi, repl: SECRET_LABEL }, // clé agent SoulBah
   { re: /\bsbap_[A-Za-z0-9_-]+\.[0-9a-f]{64}\b/g, repl: SECRET_LABEL }, // jeton d'approbation
+  { re: /\bsbadm_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g, repl: SECRET_LABEL }, // session d'administration (CC LOT 1)
+  { re: /\botpauth:\/\/[^\s"']+/gi, repl: SECRET_LABEL }, // URI d'inscription TOTP (porte le secret)
   { re: /\bAKIA[0-9A-Z]{16}\b/g, repl: SECRET_LABEL }, // AWS
   { re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, repl: SECRET_LABEL }, // GitHub
   { re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, repl: SECRET_LABEL }, // Slack
@@ -26,7 +28,7 @@ const PATTERNS: { re: RegExp; repl: string }[] = [
 
 /** Clés de champs dont la valeur entière est un secret, quel que soit son contenu. */
 const SENSITIVE_KEYS =
-  /^(password|passwd|mot_de_passe|secret|token|api_?key|authorization|key_hash|private_key|access_token|refresh_token|x-agent-key|x-ia-token|approval_token|dev_local_token|approval_secret)$/i;
+  /^(password|passwd|mot_de_passe|secret|token|api_?key|authorization|key_hash|private_key|access_token|refresh_token|x-agent-key|x-ia-token|approval_token|dev_local_token|approval_secret|x-admin-session|totp_code|totp_secret|totp_secret_enc|recovery_codes?|recovery_code_hashes|trusted_core_key)$/i;
 
 /** Libellés déjà posés par lib/redact.ts : jamais retouchés. */
 const ALREADY_MASKED = /^\[(texte|secret) masqué(?: : \d+ car\.)?\]$/;

@@ -12,6 +12,7 @@ import {
   LogOut,
   MessageCircle,
   BookOpen,
+  Gauge,
 } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { useSystemStatus } from "@/hooks/useSystemStatus";
@@ -33,6 +34,8 @@ const navItems = [
   { icon: Monitor, label: "Automatisation", path: "/automation" },
   { icon: Video, label: "Vidéo", path: "/video" },
   { icon: Shield, label: "Sécurité", path: "/security" },
+  // CC LOT 1 : interface d'administration (PDG / Super Admin / Admin ; le serveur refuse les autres).
+  { icon: Gauge, label: "Control Center", path: "/control-center" },
   { icon: Settings, label: "Paramètres", path: "/settings" },
 ];
 

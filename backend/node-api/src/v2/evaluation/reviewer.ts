@@ -10,6 +10,8 @@ import { postMessage } from "../bus/messages.js";
 import { TASK_COLS, getTask, transitionTask, type TaskRow } from "../tasks/repo.js";
 import { loadActions, type RubricJudge } from "./engine.js";
 import { P1_ROLE_NAMES } from "../planner/roles.js";
+import { dailyBudgetExhaustedSql, sessionBudgetExhaustedSql } from "../../services/modelBudget.js";
+import { getSystemState } from "../../trustedCore/systemState.js";
 
 /** Rôles exécutés par P1 lui-même (jamais attribués à un runtime) : catalogue des rôles (LOT 11). */
 export const P1_ROLES: readonly string[] = P1_ROLE_NAMES;
@@ -19,11 +21,15 @@ const REVIEW_LEASE_MS = 5 * 60 * 1000;
 export interface ReviewReport {
   reviewed: number;
   errors: number;
+  /** CC LOT 1 : STOP SOULBAH actif, aucune relecture lancée. */
+  stopped?: boolean;
 }
 
 export async function runReviews(opts: { limit?: number; judge?: RubricJudge; now?: Date } = {}): Promise<ReviewReport> {
   const limit = Math.max(1, Math.min(20, opts.limit ?? 5));
   const report: ReviewReport = { reviewed: 0, errors: 0 };
+  // CC LOT 1 : pendant STOP SOULBAH, P1 n'exécute rien (reprise après la levée).
+  if ((await getSystemState()).emergency_stop) return { ...report, stopped: true };
   const seen: string[] = [];
   for (let i = 0; i < limit; i++) {
     let picked: string | null = null;
@@ -34,6 +40,7 @@ export async function runReviews(opts: { limit?: number; judge?: RubricJudge; no
           `SELECT ${TASK_COLS.split(",").map((c) => `t.${c.trim()}`).join(", ")}
              FROM soulbah.tasks t JOIN soulbah.sessions s ON s.id = t.session_id
             WHERE t.status = 'READY' AND t.role = ANY($1::text[]) AND s.status = 'RUNNING' AND NOT (t.id = ANY($2::uuid[]))
+              AND NOT ${sessionBudgetExhaustedSql("s")} AND NOT ${dailyBudgetExhaustedSql("t.user_id")}
             ORDER BY t.priority, t.created_at FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
           [["qa_reviewer"], seen],
         );

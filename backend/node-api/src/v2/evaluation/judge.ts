@@ -2,6 +2,7 @@
 // évaluateur. Le contexte transmis est borné et déjà rédigé (preuves stockées sans secret ni
 // base64) ; la confiance d'un tel jugement est « low » (criteria.ts).
 import { judgeRubric } from "../../clients/iaClient.js";
+import { withModelContext } from "../../services/modelBudget.js";
 import type { RubricInput } from "./engine.js";
 
 export const MAX_CONTEXT_CHARS = 30_000;
@@ -22,5 +23,7 @@ export function rubricContext(input: RubricInput): string {
 }
 
 export async function defaultRubricJudge(input: RubricInput): Promise<{ passed: boolean; reason: string }> {
-  return judgeRubric({ rubric: input.rubric, context: rubricContext(input) });
+  const call = () => judgeRubric({ rubric: input.rubric, context: rubricContext(input) });
+  // CC LOT 1 (défaut c) : coût imputé à la mission de la tâche jugée (budget contrôlé avant l'appel).
+  return input.task.user_id ? withModelContext({ userId: input.task.user_id, sessionId: input.task.session_id ?? null, taskId: input.task.id }, call) : call();
 }

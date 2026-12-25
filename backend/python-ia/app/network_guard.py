@@ -23,6 +23,17 @@ rien n'est bloqué ; en OFFLINE une destination est permise si c'est :
   - une adresse IP NON publique (réseau local, lien local, bouclage) ;
 tout le reste (noms d'Internet, adresses publiques) est refusé et compté (status()).
 
+CC LOT 1 (Trusted Core) : `set_context_offline(True)` impose la même règle qu'OFFLINE au seul contexte
+courant (une requête de python-ia quand l'interrupteur « Internet » du Control Center est coupé), quel que soit
+le mode du processus ; jamais l'inverse (un contexte ne rouvre rien en OFFLINE). Les threads lancés depuis la
+requête par le threadpool héritent de ce contexte (contextvars copiés).
+
+Couche asyncio (CC LOT 1, relecture) : sous Windows, la boucle Proactor (celle d'uvicorn) se connecte par
+ConnectEx, SANS événement d'audit socket.connect, et résout les noms dans un exécuteur qui ne copie pas le
+contexte. `install()` enveloppe donc aussi les points d'entrée réseau de la boucle (getaddrinfo,
+create_connection, sock_connect) : la règle y est appliquée dans la coroutine appelante, avec SON contexte,
+avant toute résolution ou connexion ; et run_in_executor copie désormais le contexte vers le thread.
+
 Limites assumées : une application de bureau ouverte par l'utilisateur via l'agent (navigateur,
 VS Code) n'hérite pas de ces gardes ; un programme natif qui ignore les mandataires et ouvre ses
 propres sockets n'est arrêté que par le pare-feu du système (documenté, facultatif).
@@ -34,6 +45,7 @@ import os
 import sys
 import threading
 import time
+from contextvars import ContextVar, Token
 from typing import Any, Mapping
 
 try:  # paquet (python-ia : app.network_guard)
@@ -50,6 +62,21 @@ _RECENT_MAX = 50
 _lock = threading.Lock()
 _local = threading.local()
 _state: dict[str, Any] = {"settings": None, "installed": False, "blocked": 0, "recent": []}
+# CC LOT 1 : contexte (requête) tenu hors ligne par le Trusted Core, quel que soit le mode du processus.
+_context_offline: ContextVar[bool] = ContextVar("soulbah_network_context_offline", default=False)
+
+
+def set_context_offline(offline: bool) -> Token:
+    """Tient le contexte courant hors ligne (True) ; à défaire avec reset_context(jeton)."""
+    return _context_offline.set(bool(offline))
+
+
+def reset_context(token: Token) -> None:
+    _context_offline.reset(token)
+
+
+def context_offline() -> bool:
+    return _context_offline.get()
 
 
 class NetworkGuardError(PermissionError):
@@ -97,19 +124,18 @@ def _record(host: str, event: str) -> None:
         del recent[:-_RECENT_MAX]
 
 
-def _hook(event: str, args: tuple) -> None:
-    if event not in _EVENTS:
-        return
+def _check(host: Any, event: str) -> None:
+    """Applique la règle (OFFLINE du processus, ou contexte hors ligne) à une destination ; lève si refusée."""
     settings = _state["settings"]
-    if settings is None or settings.get("mode") != "OFFLINE":
+    process_offline = settings is not None and settings.get("mode") == "OFFLINE"
+    if not process_offline and not _context_offline.get():
         return
     if getattr(_local, "busy", False):
         return
-    host: Any = None
-    if event == "socket.getaddrinfo":
-        host = args[0] if args else None
-    elif len(args) >= 2 and isinstance(args[1], tuple) and args[1]:
-        host = args[1][0]
+    if not process_offline:
+        settings = {**(settings or {}), "mode": "OFFLINE"}
+    if isinstance(host, (bytes, bytearray)):
+        host = bytes(host).decode("ascii", "replace")  # noms IDNA : déjà en ASCII (punycode)
     reason = refusal(settings, host)
     if reason:
         _local.busy = True
@@ -120,6 +146,61 @@ def _hook(event: str, args: tuple) -> None:
         raise NetworkGuardError(reason)
 
 
+def _hook(event: str, args: tuple) -> None:
+    if event not in _EVENTS:
+        return
+    host: Any = None
+    if event == "socket.getaddrinfo":
+        host = args[0] if args else None
+    elif len(args) >= 2 and isinstance(args[1], tuple) and args[1]:
+        host = args[1][0]
+    _check(host, event)
+
+
+def _install_asyncio_guard() -> None:
+    """Points d'entrée réseau de la boucle asyncio (Proactor comme Selector), contrôlés dans la coroutine
+    appelante ; run_in_executor copie le contexte (résolutions DNS et appels bloquants délégués)."""
+    import contextvars
+    import functools
+    from asyncio import base_events, proactor_events, selector_events
+
+    base = base_events.BaseEventLoop
+    if getattr(base, "_soulbah_guarded", False):
+        return
+    orig_getaddrinfo = base.getaddrinfo
+    orig_create_connection = base.create_connection
+    orig_run_in_executor = base.run_in_executor
+
+    async def getaddrinfo(self, host, port, *args, **kwargs):  # type: ignore[no-untyped-def]
+        _check(host, "asyncio.getaddrinfo")
+        return await orig_getaddrinfo(self, host, port, *args, **kwargs)
+
+    async def create_connection(self, protocol_factory, host=None, port=None, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if host is not None:
+            _check(host, "asyncio.create_connection")
+        return await orig_create_connection(self, protocol_factory, host, port, *args, **kwargs)
+
+    def run_in_executor(self, executor, func, *args):  # type: ignore[no-untyped-def]
+        ctx = contextvars.copy_context()
+        return orig_run_in_executor(self, executor, functools.partial(ctx.run, func), *args)
+
+    base.getaddrinfo = getaddrinfo  # type: ignore[method-assign]
+    base.create_connection = create_connection  # type: ignore[method-assign]
+    base.run_in_executor = run_in_executor  # type: ignore[method-assign]
+    for cls in (proactor_events.BaseProactorEventLoop, selector_events.BaseSelectorEventLoop):
+        orig_sock_connect = cls.sock_connect
+
+        def _wrap(orig):  # type: ignore[no-untyped-def]
+            async def sock_connect(self, sock, address):  # type: ignore[no-untyped-def]
+                if isinstance(address, tuple) and address:
+                    _check(address[0], "asyncio.sock_connect")
+                return await orig(self, sock, address)
+            return sock_connect
+
+        cls.sock_connect = _wrap(orig_sock_connect)  # type: ignore[method-assign]
+    base._soulbah_guarded = True  # type: ignore[attr-defined]
+
+
 def install(settings: Mapping[str, Any]) -> dict[str, Any]:
     """Active (ou reconfigure) la garde du processus. Le crochet d'audit est permanent ; il ne
     bloque qu'en OFFLINE, selon la DERNIÈRE configuration reçue."""
@@ -127,6 +208,7 @@ def install(settings: Mapping[str, Any]) -> dict[str, Any]:
         _state["settings"] = dict(settings)
         if not _state["installed"]:
             sys.addaudithook(_hook)
+            _install_asyncio_guard()
             _state["installed"] = True
     return status()
 

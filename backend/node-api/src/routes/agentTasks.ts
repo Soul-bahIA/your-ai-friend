@@ -17,6 +17,7 @@ import {
   TERMINAL_STATUSES,
 } from "../lib/agentTaskSql.js";
 import { isUuid, stripImageB64, isPlainObject } from "../lib/sanitize.js";
+import { getSystemState, readSystemState, stepsRefusal } from "../trustedCore/systemState.js";
 import { redactSecrets, redactText } from "../v2/security/redactSecrets.js";
 import { runInBackground } from "../services/backgroundJobs.js";
 import {
@@ -113,6 +114,16 @@ function insertEventBestEffort(taskId: string, userId: string, type: string, mes
 // Port de l'edge function `agent-tasks`.
 //  - announce / poll / update / event / control (GET) : worker local, x-agent-key
 //  - create / list / control (POST) / cancel / approve / events / screenshot : app web, JWT
+//
+// CC LOT 1 (Trusted Core) : pendant STOP SOULBAH, le poll ne distribue rien, aucun claim n'est accepté, chaque
+// tâche en cours reçoit control « stop » et la création (ou l'approbation d'une correction) est refusée (423).
+// En SAFE MODE (étapes au-dessus de L0) ou contrôle de l'ordinateur coupé (étapes qui pilotent le bureau), les
+// tâches concernées ne sont ni distribuées, ni réclamables, ni créées ; celles en cours reçoivent « stop ».
+
+/** Étapes d'une tâche V1 (payload.steps). */
+function taskSteps(payload: unknown): unknown {
+  return isPlainObject(payload) ? payload.steps : undefined;
+}
 
 export async function agentTaskRoutes(app: FastifyInstance): Promise<void> {
   // --- Worker local : annonce de sa configuration (au démarrage) ---
@@ -139,9 +150,13 @@ export async function agentTaskRoutes(app: FastifyInstance): Promise<void> {
     "/api/agent-tasks/poll",
     { preHandler: requireAgentKey, config: { rateLimit: agentRateLimit } },
     async (request) => {
+      const state = await getSystemState();
+      if (state.emergency_stop) return { tasks: [], emergency_stop: true, reason: state.emergency_stop_reason };
       const q = buildPollQuery(request.agentUserId!, request.agentKeyId!);
       const { rows } = await pool.query(q.sql, q.values);
-      return { tasks: rows };
+      if (!state.safe_mode && state.computer_control) return { tasks: rows };
+      const tasks = rows.filter((t) => !stepsRefusal(state, taskSteps(t.payload)));
+      return { tasks, withheld: rows.length - tasks.length, safe_mode: state.safe_mode, computer_control: state.computer_control };
     },
   );
 
@@ -166,6 +181,20 @@ export async function agentTaskRoutes(app: FastifyInstance): Promise<void> {
       if (attempt === null) return reply.status(400).send({ error: "attempt doit être un entier ≥ 0" });
       if (body.error_message !== undefined && body.error_message !== null && typeof body.error_message !== "string") {
         return reply.status(400).send({ error: "error_message doit être un texte" });
+      }
+      // CC LOT 1 : aucun claim pendant STOP ; ni pour des étapes refusées par SAFE MODE / contrôle coupé.
+      // Les fins de tâche (completed / failed / cancelled) restent acceptées : l'agent rend compte de l'arrêt.
+      if (body.status === "in_progress") {
+        // Lecture fraîche (sans cache) : un STOP validé à l'instant n'est jamais manqué par un claim.
+        const state = await readSystemState();
+        if (state.emergency_stop) {
+          return reply.status(409).send({ error: "STOP SOULBAH actif : aucune tâche ne démarre", emergency_stop: true, control: "stop" });
+        }
+        if (state.safe_mode || !state.computer_control) {
+          const cur = await pool.query("SELECT payload FROM agent_tasks WHERE id = $1 AND user_id = $2", [body.task_id, userId]);
+          const refusal = cur.rows.length ? stepsRefusal(state, taskSteps(cur.rows[0].payload)) : null;
+          if (refusal) return reply.status(409).send({ error: `${refusal} : tâche non démarrée`, refused_by: "trusted_core" });
+        }
       }
 
       // Les captures du rapport final ne sont JAMAIS stockées : les dernières sont passées
@@ -279,8 +308,12 @@ export async function agentTaskRoutes(app: FastifyInstance): Promise<void> {
       const userId = request.agentUserId!;
       const { id } = request.params as { id: string };
       if (!isUuid(id)) return reply.status(400).send({ error: "id invalide" });
-      const { rows } = await pool.query("SELECT control FROM agent_tasks WHERE id = $1 AND user_id = $2", [id, userId]);
+      const { rows } = await pool.query("SELECT control, payload FROM agent_tasks WHERE id = $1 AND user_id = $2", [id, userId]);
       if (rows.length === 0) return gone(reply);
+      // CC LOT 1 : l'état du système impose « stop » (STOP SOULBAH ; SAFE MODE / contrôle coupé selon les étapes).
+      const state = await getSystemState();
+      const refusal = stepsRefusal(state, taskSteps(rows[0].payload));
+      if (refusal) return { control: "stop", reason: refusal };
       return { control: rows[0].control ?? "none" };
     },
   );
@@ -347,6 +380,13 @@ export async function agentTaskRoutes(app: FastifyInstance): Promise<void> {
     const userId = request.user!.id;
     const { id } = request.params as { id: string };
     if (!isUuid(id)) return reply.status(400).send({ error: "id invalide" });
+    // CC LOT 1 : une correction approuvée part vers l'agent — refusée pendant STOP / SAFE MODE / contrôle coupé.
+    const state = await getSystemState();
+    if (state.emergency_stop || state.safe_mode || !state.computer_control) {
+      const cur = await pool.query("SELECT payload FROM agent_tasks WHERE id = $1 AND user_id = $2", [id, userId]);
+      const refusal = cur.rows.length ? stepsRefusal(state, taskSteps(cur.rows[0].payload)) : null;
+      if (refusal) return reply.status(423).send({ error: `${refusal} : approbation de la correction refusée`, refused_by: "trusted_core" });
+    }
     const q = buildApprove(id, userId);
     const { rows } = await pool.query(q.sql, q.values);
     if (rows.length === 1) {
@@ -425,6 +465,10 @@ export async function agentTaskRoutes(app: FastifyInstance): Promise<void> {
     const { task_type, priority, agent_key_id } = parsed.value;
 
     // PC ciblé (contrat §7) puis chemins confinés à SES dossiers autorisés (S21).
+    // CC LOT 1 : création refusée pendant STOP SOULBAH (et pour des étapes refusées par SAFE MODE / contrôle coupé).
+    const refusal = stepsRefusal(await getSystemState(), parsed.value.payload.steps);
+    if (refusal) return reply.status(423).send({ error: `${refusal} : création de tâches agent refusée`, refused_by: "trusted_core" });
+
     const target = await resolveTargetKey(userId, agent_key_id);
     if (!target.ok) return reply.status(target.status).send({ error: target.error, agents: target.agents });
     const steps = parsed.value.payload.steps as Record<string, unknown>[];

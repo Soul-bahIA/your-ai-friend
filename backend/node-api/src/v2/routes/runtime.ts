@@ -1,6 +1,11 @@
 // Routes V2 — runtime (PC exécutant, clé agent) — LOT 7, audit §9.2 (register · lease ·
 // keepalive · result · messages · checkpoints). Toute écriture est clôturée par
 // (task_id, attempt, lease_owner) : un runtime ne peut agir que sur les tâches qu'il détient.
+//
+// CC LOT 1 : GET /api/v2/runtime/control (clé agent) expose l'état du Trusted Core à interroger toutes les
+// 2 s par le superviseur ({emergency_stop, safe_mode, computer_control, state_version}, cache ≤ 1 s) ; le
+// bail rapporte le même état ; une action « planned » / « attempted » refusée par l'état du système
+// (STOP, SAFE MODE au-dessus de L0, contrôle de l'ordinateur coupé) est refusée (403) et n'est pas journalisée.
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { pool, withTransaction } from "../../db.js";
 import { requireAgentKey } from "../../auth.js";
@@ -16,6 +21,7 @@ import { isActionStatus, listActions, upsertAction } from "../runtime/actions.js
 import { containsBinaryBlob, validateEvidenceList } from "../evidence.js";
 import { audit } from "../audit.js";
 import { recordRuntimeResources, sanitizeLiveResources } from "../resources/resourceManager.js";
+import { getSystemState, stepsRefusal } from "../../trustedCore/systemState.js";
 
 function bad(reply: FastifyReply, error: string) {
   return reply.status(400).send({ error });
@@ -96,7 +102,39 @@ export async function runtimeRoutes(app: FastifyInstance): Promise<void> {
     if (live) await recordRuntimeResources(rt.id, live);
     const slots = typeof body.slots === "number" && Number.isInteger(body.slots) ? Math.max(0, Math.min(32, body.slots)) : 1;
     const out = await lease({ runtimeId: rt.id, userId: request.agentUserId!, slots });
-    return { tasks: out.granted, max_parallel: out.max_parallel, running: out.running, skipped_resources: out.skipped_resources, memory_limited: out.memory_limited === true, lease_seconds: config.v2LeaseSeconds };
+    return {
+      tasks: out.granted,
+      max_parallel: out.max_parallel,
+      running: out.running,
+      skipped_resources: out.skipped_resources,
+      memory_limited: out.memory_limited === true,
+      lease_seconds: config.v2LeaseSeconds,
+      // CC LOT 1 : état du Trusted Core vu par ce bail.
+      emergency_stop: out.emergency_stop === true,
+      safe_mode: out.safe_mode === true,
+      computer_control: out.computer_control !== false,
+      budget_exhausted: out.budget_exhausted ?? null,
+    };
+  });
+
+  // --- CC LOT 1 : ordres du Trusted Core (STOP SOULBAH, SAFE MODE, contrôle de l'ordinateur) ----------------
+  // Très légère (cache de 1 s, clé agent en cache) : interrogée toutes les 2 s par le superviseur, qui arrête
+  // ses workers dès emergency_stop (et ceux qui pilotent le bureau dès computer_control = false).
+  app.get("/api/v2/runtime/control", agentOpts, async (_request, reply) => {
+    let state;
+    try {
+      state = await getSystemState();
+    } catch {
+      return reply.status(503).send({ error: "État du système illisible (base injoignable) : appliquez le dernier état connu" });
+    }
+    return {
+      emergency_stop: state.emergency_stop,
+      emergency_stop_reason: state.emergency_stop ? state.emergency_stop_reason : null,
+      safe_mode: state.safe_mode,
+      safe_mode_reason: state.safe_mode ? state.safe_mode_reason : null,
+      computer_control: state.computer_control,
+      state_version: state.version,
+    };
   });
 
   app.post("/api/v2/runtime/keepalive", agentOpts, async (request, reply) => {
@@ -214,6 +252,14 @@ export async function runtimeRoutes(app: FastifyInstance): Promise<void> {
     if (stepIndex === null) return bad(reply, "step_index : entier ≥ 0 requis");
     if (typeof body.tool !== "string" || !/^[a-z][a-z0-9_]{0,39}$/.test(body.tool)) return bad(reply, "tool : type d'étape attendu");
     if (!isActionStatus(body.status)) return bad(reply, "status : planned | attempted | executed | verified | failed | skipped | simulated");
+    // CC LOT 1 : avant exécution (planned / attempted), l'état du système peut refuser l'outil.
+    if (body.status === "planned" || body.status === "attempted") {
+      const refusal = stepsRefusal(await getSystemState(), [{ type: body.tool }]);
+      if (refusal) {
+        await audit({ userId: request.agentUserId, taskId: id, actor: held.owner, action: "action.refused", entity: "task", entityId: id, data: { tool: body.tool, reason: refusal, step_index: stepIndex } }).catch(() => {});
+        return reply.status(403).send({ error: `action refusée : ${refusal}`, reason: refusal });
+      }
+    }
     if (body.params !== undefined && !isPlainObject(body.params)) return bad(reply, "params : objet attendu");
     const ev = validateEvidenceList(body.evidence);
     if (!ev.ok) return bad(reply, ev.error);

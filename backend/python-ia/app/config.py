@@ -94,5 +94,16 @@ def settings_resolution() -> dict[str, Any]:
 
 
 def soulbah_settings_now() -> dict[str, Any]:
-    """Configuration résolue du processus (lue une fois ; settings_resolution.cache_clear())."""
-    return settings_resolution()["settings"]
+    """Configuration résolue du processus (lue une fois ; settings_resolution.cache_clear()).
+
+    CC LOT 1 : pendant une requête de node-api, le mode est celui du processus PLAFONNÉ par la politique du
+    Trusted Core (x-soulbah-policy) : Internet coupé → OFFLINE ; IA externes coupées → au plus LOCAL_INTERNET.
+    Jamais plus ouvert que le mode configuré."""
+    from . import request_context  # import tardif : request_context n'importe rien de l'application
+
+    settings = settings_resolution()["settings"]
+    policy = request_context.current_policy()
+    if policy is None:
+        return settings
+    mode = request_context.capped_mode(str(settings.get("mode")), policy)
+    return settings if mode == settings.get("mode") else {**settings, "mode": mode}

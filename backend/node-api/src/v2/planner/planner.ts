@@ -2,6 +2,7 @@
 // plan posé sur la session (AWAITING_APPROVAL) → approbation de l'utilisateur → RUNNING. Le
 // modèle ne décide de rien : un plan refusé par validateDag n'est jamais posé (422 + erreurs).
 import { proposePlan, ServiceError } from "../../clients/iaClient.js";
+import { withModelContext } from "../../services/modelBudget.js";
 import type { Queryable } from "../../db.js";
 import { getUserAllowedDirs } from "../../services/agentKeys.js";
 import { userActor } from "../audit.js";
@@ -37,13 +38,16 @@ export async function draftPlan(
   }
   const goal = (input.goal ?? session.goal).trim();
   try {
-    const proposal = await proposePlan({
-      goal,
-      roles: ROLES.map((r) => ({ name: r.name, description: r.description, executor: r.executor, max_security_level: r.max_security_level, tools: [...r.tools] })),
-      allowed_dirs: allowedDirs,
-      max_security_level: session.max_security_level,
-      context: input.context,
-    });
+    // CC LOT 1 (défaut c) : coût de la proposition imputé à la mission (budget vérifié avant l'appel).
+    const proposal = await withModelContext({ userId: session.user_id, sessionId: session.id }, () =>
+      proposePlan({
+        goal,
+        roles: ROLES.map((r) => ({ name: r.name, description: r.description, executor: r.executor, max_security_level: r.max_security_level, tools: [...r.tools] })),
+        allowed_dirs: allowedDirs,
+        max_security_level: session.max_security_level,
+        context: input.context,
+      }),
+    );
     if (!proposal.feasible) return { ok: false, status: 422, error: "Objectif jugé irréalisable par le planificateur", reason: proposal.reason };
     return { ok: true, plan: proposal.plan, source: "llm", understanding: proposal.understanding };
   } catch (e) {

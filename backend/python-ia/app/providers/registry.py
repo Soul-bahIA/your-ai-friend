@@ -13,7 +13,7 @@ import os
 from urllib.parse import urlsplit
 
 from .. import soulbah_settings
-from ..config import fake_provider_enabled, is_lax_env, soulbah_env, soulbah_settings_now
+from ..config import fake_provider_enabled, is_lax_env, settings_resolution, soulbah_env
 from .anthropic_provider import AnthropicProvider
 from .base import LLMProvider
 from .fake import FakeProvider
@@ -88,7 +88,9 @@ BLOCKED_BY_MODE: dict[str, str] = {}
 def build_providers() -> dict[str, LLMProvider]:
     providers: dict[str, LLMProvider] = {}
     BLOCKED_BY_MODE.clear()
-    settings = soulbah_settings_now()
+    # Mode du PROCESSUS, jamais celui d'une requête : le registre est construit une fois et partagé ; la
+    # politique du Trusted Core (x-soulbah-policy) est appliquée par requête dans Router.plan_hops.
+    settings = settings_resolution()["settings"]
     cloud_ok = soulbah_settings.cloud_models_allowed(settings)
 
     # LOT 3 : pile de dev sans clé → UNIQUEMENT le fournisseur factice (jamais hors dev/test,

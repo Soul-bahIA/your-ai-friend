@@ -101,6 +101,14 @@ export function checkStartupEnv(
     warnings.push("AUTH_MODE=dev-local : vérification Supabase des JWT DÉSACTIVÉE — un seul utilisateur de dev, boucle locale uniquement");
   }
 
+  // CC LOT 1 : clé du Trusted Core. Fournie mais invalide → démarrage refusé (une faute de frappe ne doit pas
+  // passer pour « absente ») ; absente → l'administration est refusée (fail closed), le reste fonctionne.
+  const tcKey = (env.SOULBAH_TRUSTED_CORE_KEY ?? "").trim();
+  if (tcKey) {
+    const raw = /^[A-Za-z0-9+/_-]+={0,2}$/.test(tcKey) ? Buffer.from(tcKey.replace(/-/g, "+").replace(/_/g, "/"), "base64") : null;
+    if (!raw || raw.length !== 32) errors.push("SOULBAH_TRUSTED_CORE_KEY invalide : base64 de 32 octets attendu (ou laissez-la vide et utilisez le fichier créé par admin:bootstrap)");
+  }
+
   // V3 LOT 1 : configuration centrale (mode OFFLINE / LOCAL_INTERNET / HYBRID…). Une valeur
   // invalide bloque le démarrage ; en OFFLINE, les services dont dépend node-api doivent être
   // joignables sans Internet (bouclage, nom local sans point, ou hôte déclaré).

@@ -21,6 +21,7 @@ import { redactSecrets } from "../v2/security/redactSecrets.js";
 import { goalToSession } from "../v2/planner/bridge.js";
 import { getScreenshot } from "../services/screenshots.js";
 import { config } from "../config.js";
+import { getSystemState, stepsRefusal } from "../trustedCore/systemState.js";
 
 // Moteur de raisonnement — côté orchestration :
 //   POST /api/agent/goal : objectif en langage naturel → plan (LLM) → agent_task ciblée
@@ -91,6 +92,9 @@ export async function planAndQueueGoal(
 ): Promise<GoalOutcome> {
   const trimmed = goal.trim();
   if (!trimmed) return { ok: false, status: 400, error: "goal requis" };
+  // CC LOT 1 : aucune tâche d'agent créée pendant STOP SOULBAH (vérifié avant même de planifier).
+  const state = await getSystemState();
+  if (state.emergency_stop) return { ok: false, status: 423, error: "STOP SOULBAH actif : création de tâches agent refusée", reason: state.emergency_stop_reason ?? undefined };
 
   // PC ciblé : le planner ne voit que les dossiers autorisés de CETTE clé (T16).
   const target = await resolveTargetKey(userId, opts.agentKeyId);
@@ -149,6 +153,13 @@ export async function planAndQueueGoal(
       understanding: plan.understanding,
       reason: invalid,
     };
+  }
+
+  // CC LOT 1 : plan refusé par l'état du système (STOP survenu pendant la planification, SAFE MODE, contrôle coupé).
+  const refusal = stepsRefusal(await getSystemState(), steps);
+  if (refusal) {
+    await logEvent(userId, "Agent", `Objectif non mis en file : ${refusal}`, "warning");
+    return { ok: false, status: 423, error: `${refusal} : création de tâches agent refusée`, understanding: plan.understanding, reason: refusal };
   }
 
   const targetId = target.key?.id ?? null;
@@ -327,6 +338,8 @@ export async function maybeEvaluateGoalTask(
   const correctionKeyId = task.target_agent_key_id ?? task.claimed_by_key_id ?? null;
   const skip = evaluationSkipReason(task);
   if (skip) return { skipped: skip };
+  // CC LOT 1 : pendant STOP SOULBAH, aucune évaluation (donc aucune correction proposée ni mémoire écrite).
+  if ((await getSystemState()).emergency_stop) return { skipped: "emergency_stop" };
   const meta = task.payload!.goal_meta!;
   const plannedSteps = Array.isArray(task.payload!.steps) ? task.payload!.steps : [];
 

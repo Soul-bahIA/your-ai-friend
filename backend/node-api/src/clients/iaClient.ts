@@ -3,6 +3,8 @@ import { config } from "../config.js";
 import { mapUpstreamStatus } from "../lib/upstream.js";
 import { logger } from "../lib/logger.js";
 import { parseLlmUsage, recordLlmUsage } from "../services/llmUsage.js";
+import { currentModelContext, modelBudgetRefusal } from "../services/modelBudget.js";
+import { POLICY_HEADER, currentEffectivePolicy, policyHeaderValue } from "../trustedCore/systemState.js";
 
 /** Erreur portant un code HTTP à propager (429/402/502…). */
 export class ServiceError extends Error {
@@ -30,6 +32,15 @@ export function iaHeaders(extra: Record<string, string> = {}): Record<string, st
   return h;
 }
 
+/**
+ * CC LOT 1 : en-têtes de CHAQUE appel à python-ia, avec la politique effective du Trusted Core
+ * (x-soulbah-policy = {"internet": bool, "external_ai": bool} : mode de configuration ET interrupteurs maîtres ;
+ * état illisible → tout fermé). python-ia applique la plus restrictive de cette politique et de la sienne.
+ */
+export async function iaHeadersWithPolicy(extra: Record<string, string> = {}): Promise<Record<string, string>> {
+  return iaHeaders({ ...extra, [POLICY_HEADER]: policyHeaderValue(await currentEffectivePolicy()) });
+}
+
 /** Marge laissée à python-ia pour répondre avant que node n'abandonne l'appel. */
 const DEADLINE_MARGIN_MS = 2_000;
 
@@ -43,11 +54,16 @@ export function deadlineHeaderMs(timeoutMs: number): number {
 
 async function postIa<T>(path: string, body: unknown, opts: { long?: boolean } = {}): Promise<T> {
   const timeoutMs = opts.long ? LONG_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+  // CC LOT 1 (défaut c) : budget de la mission et budget quotidien vérifiés AVANT l'appel.
+  const ctx = currentModelContext();
+  const refusal = await modelBudgetRefusal(ctx);
+  if (refusal) throw new ServiceError(402, `Appel de modèle refusé : ${refusal}`);
+  const headers = await iaHeadersWithPolicy({ "Content-Type": "application/json", "x-deadline-ms": String(deadlineHeaderMs(timeoutMs)) });
   let res: Awaited<ReturnType<typeof undiciFetch>>;
   try {
     res = await undiciFetch(`${config.iaServiceUrl}${path}`, {
       method: "POST",
-      headers: iaHeaders({ "Content-Type": "application/json", "x-deadline-ms": String(deadlineHeaderMs(timeoutMs)) }),
+      headers,
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
       ...(opts.long ? { dispatcher: longDispatcher } : {}),
@@ -63,7 +79,7 @@ async function postIa<T>(path: string, body: unknown, opts: { long?: boolean } =
   // Métrage (LOT 5) : agrégé, journalisé et écrit dans soulbah.tool_calls pour l'utilisateur de
   // la requête courante ; jamais attendu (la réponse ne dépend pas de la base).
   const usage = parseLlmUsage(res.headers.get("x-llm-usage"));
-  if (usage) void recordLlmUsage(path, usage);
+  if (usage) void recordLlmUsage(path, usage, ctx);
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { detail?: unknown; error?: unknown };
     const detail = typeof data.detail === "string" ? data.detail : typeof data.error === "string" ? data.error : "";
@@ -358,7 +374,7 @@ export interface ModelsStatus {
 /** V3 LOT 6 : GET /v2/resources (mémoire de la machine du modèle, files d'inférence) ; null si injoignable. */
 export async function resourcesStatus(timeoutMs = 5_000): Promise<Record<string, unknown> | null> {
   try {
-    const res = await undiciFetch(`${config.iaServiceUrl}/v2/resources`, { headers: iaHeaders(), signal: AbortSignal.timeout(timeoutMs) });
+    const res = await undiciFetch(`${config.iaServiceUrl}/v2/resources`, { headers: await iaHeadersWithPolicy(), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return null;
     return (await res.json()) as Record<string, unknown>;
   } catch {
@@ -369,7 +385,7 @@ export async function resourcesStatus(timeoutMs = 5_000): Promise<Record<string,
 /** GET /v2/models (délai court) ; null si python-ia est injoignable ou en erreur. */
 export async function modelsStatus(timeoutMs = 5_000): Promise<ModelsStatus | null> {
   try {
-    const res = await undiciFetch(`${config.iaServiceUrl}/v2/models`, { headers: iaHeaders(), signal: AbortSignal.timeout(timeoutMs) });
+    const res = await undiciFetch(`${config.iaServiceUrl}/v2/models`, { headers: await iaHeadersWithPolicy(), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return null;
     return (await res.json()) as ModelsStatus;
   } catch {

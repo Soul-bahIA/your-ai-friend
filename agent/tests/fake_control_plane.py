@@ -46,6 +46,13 @@ class FakeControlPlane:
         self.artifacts: dict[str, bytes] = {}
         # Panne simulée (LOT 10 chaos) : toute route répond 503 ; requêtes refusées comptées.
         self.down = False
+        # CC LOT 1 : état du Trusted Core (GET control) ; control_status ≠ 200 simule un serveur ancien (404)
+        # ou un état illisible (503). Pendant STOP : aucun bail, keepalive « stop » pour tout, tâches BLOCKED.
+        self.system: dict[str, Any] = {"emergency_stop": False, "emergency_stop_reason": None, "safe_mode": False,
+                                       "safe_mode_reason": None, "computer_control": True, "state_version": 1}
+        self.control_status = 200
+        self.control_reads = 0
+        self.lease_calls_during_stop = 0
         self.refused_while_down = 0
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -93,6 +100,18 @@ class FakeControlPlane:
             if t["status"] == "WAITING":
                 t["status"] = "RUNNING"
 
+    def set_emergency_stop(self, on: bool, reason: str = "test") -> None:
+        """Comme le vrai serveur : activation → tâches détenues passées BLOCKED (bail libéré) ; levée → READY."""
+        with self.lock:
+            self.system.update(emergency_stop=on, emergency_stop_reason=reason if on else None,
+                               state_version=self.system["state_version"] + 1)
+            for t in self.tasks.values():
+                if on and t["status"] in LEASED:
+                    t["status"], t["lease_owner"] = "BLOCKED", None
+                elif not on and t["status"] == "BLOCKED":
+                    t["status"] = "READY"
+                    self.queue.append(t["id"])
+
     # --- routes ------------------------------------------------------------------------------
     def handle(self, method: str, path: str, body: Any, headers: Any) -> tuple[int, Any]:
         if not headers.get("x-agent-key"):
@@ -115,7 +134,16 @@ class FakeControlPlane:
                     return self.register_status, {"error": "runtime refusé : test", "min_version": "9.0.0", "protocol": 1}
                 return 200, {"runtime_id": self.runtime_id, "max_slots": body.get("max_slots", 6), "protocol": 1,
                              "lease_seconds": self.lease_seconds, "max_parallel": 6}
+            if route == "control":
+                self.control_reads += 1
+                if self.control_status != 200:
+                    return self.control_status, {"error": "control indisponible (test)"}
+                return 200, dict(self.system)
             if route == "lease":
+                if self.system["emergency_stop"]:
+                    self.lease_calls_during_stop += 1
+                    return 200, {"tasks": [], "running": 0, "max_parallel": 6, "lease_seconds": self.lease_seconds,
+                                 "emergency_stop": True}
                 granted = []
                 for _ in range(int(body.get("slots") or 0)):
                     if not self.queue:
@@ -131,7 +159,7 @@ class FakeControlPlane:
                 for item in body.get("tasks") or []:
                     t = self.tasks.get(item["task_id"])
                     ok = t is not None and t["status"] in LEASED and t["attempt"] == item["attempt"] \
-                        and t["lease_owner"] == owner
+                        and t["lease_owner"] == owner and not self.system["emergency_stop"]
                     out.append({"task_id": item["task_id"], "status": t["status"] if t else "unknown",
                                 "control": "continue" if ok else "stop", "lease_expires_at": None,
                                 "answers": list(t["answers"]) if t else [], "messages": []})
