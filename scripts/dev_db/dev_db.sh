@@ -207,8 +207,8 @@ LLM_FAKE_PROVIDER=1
 SOULBAH_API_URL=http://127.0.0.1:3000
 SOULBAH_AGENT_KEY=$key
 SOULBAH_ALLOWED_DIRS=$workspace
-# --- tests d'intégration node-api (Fastify inject sur ce Postgres) ---
-TEST_DATABASE_URL=$(db_url)
+# --- tests d'intégration node-api : base jetable DISTINCTE (jamais la base de dev ci-dessus) ---
+TEST_DATABASE_URL=$(test_db_url)
 EOF
   info "écrit : $ENV_FILE"
   echo "   Appel JWT de dev : curl -H \"Authorization: Bearer \$DEV_LOCAL_TOKEN\" http://127.0.0.1:3000/api/agent-tasks"

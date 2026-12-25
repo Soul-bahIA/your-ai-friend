@@ -27,6 +27,7 @@ import pg from "pg";
 import { bootstrapAdmin } from "../../src/trustedCore/bootstrap.js";
 import { base32Decode, hotp, timeStep } from "../../src/trustedCore/totp.js";
 import { ExclusionList } from "../../src/projects/exclusions.js";
+import { retireRepositories } from "../helpers/retireRepositories.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const NODE_API = path.resolve(HERE, "../..");
@@ -234,10 +235,12 @@ async function main(): Promise<number> {
   const seq0 = Number((await q("SELECT coalesce(max(seq), 0) AS s FROM soulbah.audit_logs")).rows[0].s);
   try {
     await resetStop();
-    // Rejouable : l'enregistrement précédent de la preuve est retiré (base de dev).
-    for (const t of ["project_dependencies", "project_components", "project_versions", "project_environments", "project_repositories"]) {
+    // Rejouable : l'enregistrement précédent de la preuve est retiré (base de dev) ; un dépôt qui a un historique
+    // d'indexation (journal en ajout seul, LOT 3) est archivé au lieu d'être supprimé.
+    for (const t of ["project_dependencies", "project_components", "project_versions", "project_environments"]) {
       await q(`DELETE FROM soulbah.${t} WHERE project_id = $1`, [projectId]);
     }
+    await retireRepositories({ query: q }, projectId);
     const boot = await bootstrapAdmin(db, { userId: USER, role: "super_admin", actor: "console:preuve-cc02", env: { ...process.env, SOULBAH_TRUSTED_CORE_KEY: TC_KEY } });
     secret = base32Decode(boot.secretBase32);
     check(boot.roleGranted && !boot.key.created, "amorçage local : rôle super_admin, clé jetable en variable (aucun fichier créé)");

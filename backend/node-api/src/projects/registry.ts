@@ -24,7 +24,7 @@ import { audit } from "../v2/audit.js";
 import { readSystemState } from "../trustedCore/systemState.js";
 import { componentKey, computeBaseline, type Baseline } from "./baseline.js";
 import { ExclusionList, isValidPattern, normalizePattern } from "./exclusions.js";
-import { ProjectReader, ProjectReaderError } from "./reader.js";
+import { ProjectReader, ProjectReaderError, type ReaderOptions } from "./reader.js";
 
 export const ENVIRONMENTS = ["LOCAL", "DEV", "TEST", "STAGING", "PRODUCTION"] as const;
 export type EnvironmentName = (typeof ENVIRONMENTS)[number];
@@ -66,13 +66,13 @@ export interface RepositoryRow {
 }
 
 const PROJECT_COLS = "id, slug, name, kind, description, status, authorized";
-const REPO_COLS = "id, project_id, name, location, kind, vcs, access, authorized, excluded_patterns, last_indexed_commit, last_indexed_at, metadata";
+export const REPO_COLS = "id, project_id, name, location, kind, vcs, access, authorized, excluded_patterns, last_indexed_commit, last_indexed_at, metadata";
 
 export function isEnvironmentName(v: unknown): v is EnvironmentName {
   return typeof v === "string" && (ENVIRONMENTS as readonly string[]).includes(v);
 }
 
-function patternsOf(row: RepositoryRow): string[] {
+export function patternsOf(row: RepositoryRow): string[] {
   return Array.isArray(row.excluded_patterns) ? (row.excluded_patterns as unknown[]).filter(isValidPattern).map(normalizePattern) : [];
 }
 
@@ -97,7 +97,7 @@ export async function getProject(slug: string, q: Queryable = pool): Promise<Pro
   return (rows[0] as ProjectRow | undefined) ?? null;
 }
 
-function usableProject(project: ProjectRow | null): ProjectRow {
+export function usableProject(project: ProjectRow | null): ProjectRow {
   if (!project) throw new RegistryError(404, "Projet inconnu");
   if (!project.authorized || project.status !== "active") throw new RegistryError(409, "Projet non autorisé ou inactif");
   return project;
@@ -326,12 +326,12 @@ export async function locationIdentityRefusal(real: string, home: string = os.ho
 }
 
 /** Ouvre un lecteur sur un emplacement contrôlé (texte, chemin réel, identité), ou lève RegistryError(status). */
-async function openCheckedReader(location: string, status: number, label: string, patterns: string[] = []): Promise<ProjectReader> {
+export async function openCheckedReader(location: string, status: number, label: string, patterns: string[] = [], opts: Omit<ReaderOptions, "repositoryPatterns"> = {}): Promise<ProjectReader> {
   const refusal = locationRefusal(location);
   if (refusal) throw new RegistryError(status, `${label}${refusal}`);
   let reader: ProjectReader;
   try {
-    reader = await ProjectReader.open(location, { repositoryPatterns: patterns });
+    reader = await ProjectReader.open(location, { ...opts, repositoryPatterns: patterns });
   } catch (e) {
     if (e instanceof ProjectReaderError) throw new RegistryError(status, `${label}location : ${e.message}`);
     throw e;
@@ -477,18 +477,18 @@ export interface ScanResult {
 const scanning = new Set<string>();
 const STOP_REFUSAL = "STOP SOULBAH actif : analyse de projet refusée";
 
-async function refuseDuringStop(q: Queryable = pool, lock?: "share"): Promise<void> {
+export async function refuseDuringStop(q: Queryable = pool, lock?: "share", message = STOP_REFUSAL): Promise<void> {
   const state = await readSystemState(q, lock ? { lock } : {});
-  if (state.emergency_stop) throw new RegistryError(423, STOP_REFUSAL);
+  if (state.emergency_stop) throw new RegistryError(423, message);
 }
 
 /** Point de contrôle de la lecture : état relu au plus une fois par seconde (STOP pressé en cours d'analyse). */
-function stopCheckpoint(): () => Promise<void> {
+export function stopCheckpoint(message = STOP_REFUSAL): () => Promise<void> {
   let last = 0;
   return async () => {
     if (Date.now() - last < 1_000) return;
     last = Date.now();
-    await refuseDuringStop();
+    await refuseDuringStop(pool, undefined, message);
   };
 }
 

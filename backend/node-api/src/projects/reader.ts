@@ -12,6 +12,7 @@
 //   - noms que Windows résout autrement (flux « a:b », points ou espaces finaux, noms courts « ~1 ») : refusés
 //     avant tout appel au système ;
 //   - journal : chaque fichier ouvert (chemin relatif) et chaque refus (règle), pour le rapport de baseline.
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { ExclusionList, type ExclusionKind } from "./exclusions.js";
@@ -43,9 +44,17 @@ export interface ReaderJournal {
   skipped: { symlinks: number; tooLarge: number; binary: number; outside: number; hardlinks: number; unreadable: number };
   entriesSeen: number;
   truncated: boolean;
+  /**
+   * Listage incomplet : dossiers illisibles (droits, antivirus, disparus) et budget d'entrées atteint. Un fichier
+   * absent d'un listage incomplet n'est PAS un fichier supprimé (l'index du LOT 3 le garde tel quel).
+   */
+  listing: { unreadableDirs: number; truncated: boolean };
 }
 
 export class ProjectReaderError extends Error {}
+
+/** Raison d'un refus de lecture (CC LOT 3 : état « excluded » d'un fichier de l'index, avec sa raison). */
+export type ReadRefusal = "outside" | "excluded" | "budget" | "missing" | "symlink" | "hardlink" | "too_large" | "binary" | "unreadable";
 
 /** Chemin relatif POSIX propre, ou null (absolu, remontée, vide, caractère de contrôle). */
 export function normalizeRel(rel: string): string | null {
@@ -75,6 +84,7 @@ export class ProjectReader {
     skipped: { symlinks: 0, tooLarge: 0, binary: 0, outside: 0, hardlinks: 0, unreadable: 0 },
     entriesSeen: 0,
     truncated: false,
+    listing: { unreadableDirs: 0, truncated: false },
   };
   private readonly exclusions: ExclusionList;
   private readonly maxFileBytes: number;
@@ -131,12 +141,14 @@ export class ProjectReader {
       try {
         entries = await fs.readdir(path.join(this.root, rel), { withFileTypes: true });
       } catch {
+        this.journal.listing.unreadableDirs += 1;
         continue;
       }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const e of entries) {
         if (++this.journal.entriesSeen > this.maxEntries) {
           this.journal.truncated = true;
+          this.journal.listing.truncated = true;
           return files;
         }
         const childRel = rel ? `${rel}/${e.name}` : e.name;
@@ -165,44 +177,59 @@ export class ProjectReader {
    * L'exclusion est vérifiée AVANT tout accès disque.
    */
   async readText(rel: string): Promise<string | null> {
+    const r = await this.readChecked(rel);
+    return r.ok ? r.data.toString("utf8") : null;
+  }
+
+  /**
+   * Comme readText, avec l'empreinte SHA-256 des octets lus et, en cas de refus, sa raison (CC LOT 3 : état de
+   * chaque fichier de l'index). Mêmes garanties : exclusion décidée avant tout accès disque.
+   */
+  async readSource(rel: string): Promise<{ ok: true; text: string; sha256: string; size: number } | { ok: false; reason: ReadRefusal }> {
+    const r = await this.readChecked(rel);
+    if (!r.ok) return r;
+    return { ok: true, text: r.data.toString("utf8"), sha256: createHash("sha256").update(r.data).digest("hex"), size: r.data.length };
+  }
+
+  private async readChecked(rel: string): Promise<{ ok: true; data: Buffer } | { ok: false; reason: ReadRefusal }> {
     const n = normalizeRel(rel);
     if (n === null) {
       this.journal.skipped.outside += 1;
-      return null;
+      return { ok: false, reason: "outside" };
     }
     const hit = this.exclusions.match(n);
     if (hit) {
       this.noteExcluded(n, hit.kind);
-      return null;
+      return { ok: false, reason: "excluded" };
     }
     if (this.journal.opened.length >= this.maxFilesRead) {
       this.journal.truncated = true;
-      return null;
+      return { ok: false, reason: "budget" };
     }
     const full = path.join(this.root, n);
     let real: string;
     try {
       real = await fs.realpath(full);
     } catch {
-      return null;
+      return { ok: false, reason: "missing" };
     }
     // Aucun lien symbolique ni jonction sur le chemin : le chemin réel doit être exactement celui demandé.
     if (!samePath(real, full)) {
       this.journal.skipped.symlinks += 1;
-      return null;
+      return { ok: false, reason: "symlink" };
     }
     let handle: import("node:fs/promises").FileHandle | null = null;
     try {
       const before = await fs.lstat(real, { bigint: true });
-      if (!before.isFile()) return null;
+      if (!before.isFile()) return { ok: false, reason: "missing" };
       if (before.nlink > 1n) {
         this.journal.skipped.hardlinks += 1;
         if (this.journal.hardlinkSamples.length < SAMPLE_LIMIT) this.journal.hardlinkSamples.push(n);
-        return null;
+        return { ok: false, reason: "hardlink" };
       }
       if (before.size > BigInt(this.maxFileBytes)) {
         this.journal.skipped.tooLarge += 1;
-        return null;
+        return { ok: false, reason: "too_large" };
       }
       handle = await fs.open(real, "r");
       // Le fichier OUVERT doit être celui qui vient d'être vérifié (pas d'échange entre la vérification et
@@ -210,32 +237,38 @@ export class ProjectReader {
       const st = await handle.stat({ bigint: true });
       if (!st.isFile() || st.ino !== before.ino || st.dev !== before.dev || st.nlink > 1n) {
         this.journal.skipped.symlinks += 1;
-        return null;
+        return { ok: false, reason: "symlink" };
       }
       this.journal.opened.push(n);
-      // Lecture bornée par le descripteur : un fichier qui grossit entre-temps ne dépasse jamais le plafond.
+      // Lecture bornée par le descripteur : un fichier qui grossit entre-temps ne dépasse jamais le plafond. Le
+      // tampon suit la taille annoncée (+1 octet pour voir une croissance) et ne grandit qu'au besoin.
       const cap = this.maxFileBytes + 1;
-      const buf = Buffer.alloc(cap);
+      let buf = Buffer.allocUnsafe(Math.min(cap, Number(before.size) + 1));
       let total = 0;
       while (total < cap) {
-        const { bytesRead } = await handle.read(buf, total, cap - total, total);
+        if (total === buf.length) {
+          const bigger = Buffer.allocUnsafe(Math.min(cap, buf.length * 2));
+          buf.copy(bigger, 0, 0, total);
+          buf = bigger;
+        }
+        const { bytesRead } = await handle.read(buf, total, buf.length - total, total);
         if (bytesRead === 0) break;
         total += bytesRead;
       }
       if (total > this.maxFileBytes) {
         this.journal.skipped.tooLarge += 1;
-        return null;
+        return { ok: false, reason: "too_large" };
       }
       const data = buf.subarray(0, total);
       if (data.includes(0)) {
         this.journal.skipped.binary += 1;
-        return null;
+        return { ok: false, reason: "binary" };
       }
-      return data.toString("utf8");
+      return { ok: true, data };
     } catch {
       // Verrouillé, disparu, accès refusé : compté, l'analyse continue.
       this.journal.skipped.unreadable += 1;
-      return null;
+      return { ok: false, reason: "unreadable" };
     } finally {
       await handle?.close().catch(() => {});
     }

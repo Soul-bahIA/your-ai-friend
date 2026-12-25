@@ -13,7 +13,8 @@
     "test:pg": "vitest run test/integration --no-file-parallelism",
     "admin:bootstrap": "tsx src/cli/adminBootstrap.ts",
     "proof:cc01": "tsx test/e2e/ccLot1Proof.ts",
-    "proof:cc02": "tsx test/e2e/ccLot2Proof.ts"
+    "proof:cc02": "tsx test/e2e/ccLot2Proof.ts",
+    "proof:cc03": "tsx test/e2e/ccLot3Proof.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.3.0",
@@ -21,13 +22,13 @@
     "@fastify/static": "^10.1.5",
     "fastify": "^5.12.5",
     "pg": "^8.23.1",
+    "typescript": "^5.7.2",
     "undici": "^8.11.2"
   },
   "devDependencies": {
     "@types/node": "^22.20.4",
     "@types/pg": "^8.11.10",
     "tsx": "^4.23.15",
-    "typescript": "^5.7.2",
     "vitest": "^5.0.3"
   },
   "engines": {

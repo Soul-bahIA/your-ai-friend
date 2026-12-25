@@ -1,0 +1,178 @@
+// CC LOT 3 — Code Indexer : forme commune de ce que les extracteurs (TypeScript/JavaScript, Python, SQL) tirent
+// d'un fichier. Rien du contenu n'est conservé : noms, positions, signatures SANS valeurs par défaut, première
+// ligne de documentation, identifiants (index lexical) — tout masqué (redactText/scrub) avant stockage.
+import { redactText } from "../../v2/security/redactSecrets.js";
+
+/** Types de symboles de soulbah.code_symbols (contrainte code_symbols_kind_check, DB LOT 8). */
+export type SymbolKind =
+  | "module"
+  | "class"
+  | "function"
+  | "method"
+  | "interface"
+  | "type"
+  | "enum"
+  | "variable"
+  | "constant"
+  | "component"
+  | "route_handler"
+  | "migration"
+  | "sql_function"
+  | "sql_table"
+  | "test"
+  | "other";
+
+/** Types de références de soulbah.code_references (contrainte code_references_kind_check). */
+export type RefKind = "call" | "read" | "write" | "instantiate" | "extend" | "implement" | "decorate" | "reference";
+
+/** Types de dépendances de soulbah.code_dependencies. */
+export type DependencyKind = "import" | "require" | "include" | "dynamic" | "type_only";
+
+export type Language = "typescript" | "tsx" | "javascript" | "python" | "sql";
+
+/** Nom local du symbole « module » (le fichier lui-même : appels de premier niveau). */
+export const MODULE_LOCAL = "<module>";
+
+export interface ExtractedSymbol {
+  /** Nom qualifié DANS le fichier (« Classe.methode », « GET /api/x », « public.ma_fonction »), unique avec la ligne. */
+  local: string;
+  /** Nom simple (recherche « où est défini X »). */
+  name: string;
+  kind: SymbolKind;
+  lineStart: number;
+  lineEnd: number;
+  signature: string | null;
+  exported: boolean;
+  /** Export par défaut (TypeScript/JavaScript). */
+  isDefault?: boolean;
+  docstring: string | null;
+  /** Symbole conteneur (classe d'une méthode), nom local. */
+  parent: string | null;
+  /** Identifiants rencontrés dans le corps propre du symbole (index lexical ; hors chaînes et commentaires). */
+  tokens: string[];
+  meta?: Record<string, unknown>;
+}
+
+export interface ExtractedRef {
+  /** Symbole appelant (nom local du symbole englobant ; MODULE_LOCAL au premier niveau). */
+  from: string;
+  /** Nom appelé tel qu'écrit : « f », « objet.methode », « this.m », « *.m » (receveur non nommé). */
+  toName: string;
+  kind: RefKind;
+  line: number;
+  /** Appel d'une fonction SQL depuis le code (« .rpc('nom') ») ou depuis une autre fonction SQL. */
+  sql?: boolean;
+  /**
+   * Appel SQL repéré par sa forme (« nom( » dans du SQL) : retenu seulement si une fonction SQL de ce nom est
+   * définie dans le projet (sinon c'est une fonction du moteur : count(, coalesce(…).
+   */
+  sqlCandidate?: boolean;
+}
+
+export interface ImportBinding {
+  /** Nom local dans le fichier importateur (« * » : tout le module, sans nom). */
+  local: string;
+  /** Nom importé : un nom exporté, « default », ou « * » (espace de noms / module entier). */
+  imported: string;
+}
+
+export interface ExtractedImport {
+  specifier: string;
+  kind: DependencyKind;
+  line: number;
+  bindings: ImportBinding[];
+  /** Ré-export (« export { a } from './x' », « export * from './x' »). */
+  reexport?: boolean;
+  /** Python : niveau relatif (from .. import x → 2). */
+  level?: number;
+}
+
+export interface FileExtraction {
+  language: Language;
+  lineCount: number;
+  symbols: ExtractedSymbol[];
+  refs: ExtractedRef[];
+  imports: ExtractedImport[];
+  /** Nom exporté → nom local (export { a as b }, module.exports = { a }) ; complète ExtractedSymbol.exported. */
+  exportAliases?: Record<string, string>;
+  /** Échec d'analyse (erreur de syntaxe, imbrication excessive…) : le fichier est enregistré en « failed ». */
+  error?: string;
+}
+
+// --- bornes et masquage ---------------------------------------------------------------------------------
+
+export const MAX_TOKENS_PER_SYMBOL = 300;
+export const MAX_TOKENS_PER_MODULE = 1_500;
+export const MAX_SYMBOLS_PER_FILE = 2_000;
+export const MAX_REFS_PER_FILE = 6_000;
+/** Imports d'un fichier (comme Python) : au-delà, ignorés (un « barrel » hostile ne fait pas exploser la résolution). */
+export const MAX_IMPORTS_PER_FILE = 2_000;
+export const MAX_SIGNATURE = 300;
+export const MAX_DOCSTRING = 200;
+export const MAX_NAME = 200;
+
+/** Identifiant qui ressemble à un jeton (long, lettres ET chiffres) : jamais conservé dans l'index lexical. */
+export function tokenLooksSecret(t: string): boolean {
+  return t.length >= 24 && /[A-Za-z]/.test(t) && /\d/.test(t);
+}
+
+/** Identifiants dédoublonnés, bornés, sans jeton apparent. */
+export function cleanTokens(tokens: Iterable<string>, max: number): string[] {
+  const out = new Set<string>();
+  for (const t of tokens) {
+    if (out.size >= max) break;
+    if (t.length < 2 || t.length > 80 || tokenLooksSecret(t)) continue;
+    out.add(t);
+  }
+  return [...out];
+}
+
+/**
+ * Chaînes littérales de 16 caractères ou plus masquées (« "…" »), quelle que soit la quote qu'elles contiennent
+ * (« "it's …" »). À appliquer AVANT toute coupe : une chaîne coupée (sans quote fermante) ne serait plus reconnue.
+ */
+export function maskLiterals(s: string): string {
+  return s.replace(/"[^"\n]{16,}?"|'[^'\n]{16,}?'|`[^`\n]{16,}?`/g, (m) => `${m[0]}…${m[0]}`);
+}
+
+/**
+ * Texte court extrait du code (signature, documentation) : une ligne, bornée, masquée (secrets reconnus, et
+ * contenu des chaînes littérales de 16 caractères ou plus : une signature ne cite jamais une valeur).
+ */
+export function cleanText(s: string | null | undefined, max: number): string | null {
+  if (!s) return null;
+  const one = s.replace(/\s+/g, " ").trim();
+  if (!one) return null;
+  const lit = maskLiterals(one);
+  const masked = redactText(lit.length > max * 4 ? lit.slice(0, max * 4) : lit);
+  return masked.length > max ? `${masked.slice(0, max - 1)}…` : masked;
+}
+
+/** Mots qui ressemblent à un jeton (longs, lettres ET chiffres) remplacés par « [masqué] ». */
+export function maskTokenWords(s: string): string {
+  return s.replace(/[A-Za-z0-9_\-+/=]{24,}/g, (w) => (tokenLooksSecret(w) ? "[masqué]" : w));
+}
+
+/**
+ * Module importé tel qu'il est STOCKÉ (dépendance externe) : sans requête ni fragment d'URL, secrets reconnus
+ * et mots-jetons masqués, borné. La résolution, elle, utilise le texte d'origine (jamais stocké).
+ */
+export function cleanSpecifier(spec: string): string {
+  const noQuery = /^[a-z][a-z0-9+.-]*:\/\//i.test(spec) || spec.includes("?") ? spec.replace(/[?#].*$/, "") : spec;
+  return maskTokenWords(redactText(noQuery.replace(/\s+/g, " "))).slice(0, 300);
+}
+
+/** Première ligne de documentation : comme `cleanText`, et tout mot qui ressemble à un jeton est masqué. */
+export function cleanDoc(s: string | null | undefined, max: number): string | null {
+  const t = cleanText(s, max);
+  return t && maskTokenWords(t);
+}
+
+/** Nom de symbole utilisable (borne de la table : 1 à 300 caractères ; ici 200). */
+export function cleanName(s: string): string {
+  const one = s.replace(/\s+/g, " ").trim();
+  return one.length > MAX_NAME ? one.slice(0, MAX_NAME) : one;
+}
+
+/** Fichier de test (exclu de rien, mais signalé dans les réponses « qui l'appelle »). */
+export const TEST_FILE = /(^|\/)(tests?|__tests__|spec|e2e|fixtures?)(\/|$)|\.(test|spec)\.[a-z]+$|(^|\/)test_[^/]*\.py$|_test\.py$/i;

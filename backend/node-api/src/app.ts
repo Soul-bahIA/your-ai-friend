@@ -40,6 +40,7 @@ import { chatHistoryRoutes } from "./routes/chatHistory.js";
 import { resourceRoutes } from "./v2/routes/resources.js";
 import { adminRoutes } from "./routes/admin.js";
 import { projectRoutes } from "./routes/projects.js";
+import { codeRoutes } from "./routes/code.js";
 import { refuseAgentOnAdminPaths } from "./trustedCore/requireAdmin.js";
 
 /** Erreurs : 4xx → message explicite ; 5xx → message générique (détail journalisé uniquement). */
@@ -188,6 +189,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   // SAFE MODE, interrupteurs maîtres), santé, garde-fous, rôles. Jamais accessible à une clé agent.
   await app.register(adminRoutes);
   await app.register(projectRoutes); // ← CC LOT 2 : registre des projets (lecture seule)
+  await app.register(codeRoutes); // ← CC LOT 3 : index du code (où est défini X, qui l’appelle)
 
   return app;
 }

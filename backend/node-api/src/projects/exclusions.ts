@@ -77,13 +77,14 @@ export function wildcardMatch(pattern: string, text: string): boolean {
   let star = -1;
   let mark = 0;
   while (t < text.length) {
-    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === text[t])) {
-      p += 1;
-      t += 1;
-    } else if (p < pattern.length && pattern[p] === "*") {
+    // « * » du motif d'abord : un « * » littéral dans le nom (permis hors NTFS) ne doit pas le consommer.
+    if (p < pattern.length && pattern[p] === "*") {
       star = p;
       p += 1;
       mark = t;
+    } else if (p < pattern.length && (pattern[p] === "?" || pattern[p] === text[t])) {
+      p += 1;
+      t += 1;
     } else if (star !== -1) {
       p = star + 1;
       mark += 1;
@@ -103,24 +104,68 @@ function patternSegments(pattern: string): string[] {
     .map((seg) => (seg === "**" ? "**" : seg.replace(/\*+/g, "*")));
 }
 
-/** Correspondance segment par segment (programmation dynamique, O(P × T)). */
-function matchSegments(ps: string[], ts: string[]): boolean {
-  // ok[i][j] : ps[i:] correspond à ts[j:].
-  const ok: boolean[][] = Array.from({ length: ps.length + 1 }, () => new Array<boolean>(ts.length + 1).fill(false));
-  ok[ps.length][ts.length] = true;
-  for (let i = ps.length - 1; i >= 0; i -= 1) {
-    for (let j = ts.length; j >= 0; j -= 1) {
-      if (ps[i] === "**") ok[i][j] = ok[i + 1][j] || (j < ts.length && ok[i][j + 1]);
-      else ok[i][j] = j < ts.length && wildcardMatch(ps[i], ts[j]) && ok[i + 1][j + 1];
-    }
+/** Testeur d'UN segment (déjà en minuscules) : égalité, préfixe, suffixe ou contenu sans algorithme général. */
+function segmentMatcher(p: string): (s: string) => boolean {
+  if (p === "*") return () => true;
+  if (!/[*?]/.test(p)) return (s) => s === p;
+  const inner = p.slice(1, -1);
+  if (p.length > 1 && p.startsWith("*") && p.endsWith("*") && !/[*?]/.test(inner)) return (s) => s.includes(inner);
+  if (p.startsWith("*") && !/[*?]/.test(p.slice(1))) {
+    const suffix = p.slice(1);
+    return (s) => s.endsWith(suffix);
   }
-  return ok[0][0];
+  if (p.endsWith("*") && !/[*?]/.test(p.slice(0, -1))) {
+    const prefix = p.slice(0, -1);
+    return (s) => s.startsWith(prefix);
+  }
+  return (s) => wildcardMatch(p, s);
 }
 
-/** Motif → testeur (insensible à la casse, chemin POSIX), sans expression régulière. */
-export function compileGlob(pattern: string): { test(path: string): boolean } {
+export interface Glob {
+  /** Chemin POSIX quelconque (mis en minuscules ici). */
+  test(path: string): boolean;
+  /** Les `n` premiers segments (déjà en minuscules) : sans découpage ni allocation de chaîne. */
+  testSegments(segments: readonly string[], n: number): boolean;
+  /** Motif d'UN segment sans « ** » : testeur direct de ce segment (règles « à toute profondeur »). */
+  single: ((segment: string) => boolean) | null;
+}
+
+/**
+ * Motif → testeur (insensible à la casse, chemin POSIX), sans expression régulière. « ** » seul = zéro ou plusieurs
+ * segments (programmation dynamique sur une ligne, O(P × T)) ; sans « ** », comparaison segment à segment.
+ */
+export function compileGlob(pattern: string): Glob {
   const ps = patternSegments(pattern);
-  return { test: (p: string) => matchSegments(ps, p.toLowerCase().split("/").filter((x) => x !== "")) };
+  const ms = ps.map((p) => (p === "**" ? null : segmentMatcher(p)));
+  const globstar = ms.includes(null);
+  const testSegments = (ts: readonly string[], n: number): boolean => {
+    if (!globstar) {
+      if (n !== ms.length) return false;
+      for (let i = 0; i < n; i++) if (!ms[i]!(ts[i])) return false;
+      return true;
+    }
+    // next[j] : ps[i+1:] correspond à ts[j:n] ; cur[j] : ps[i:] correspond à ts[j:n].
+    let next = new Uint8Array(n + 1);
+    next[n] = 1;
+    for (let i = ms.length - 1; i >= 0; i -= 1) {
+      const cur = new Uint8Array(n + 1);
+      const m = ms[i];
+      for (let j = n; j >= 0; j -= 1) {
+        if (m === null) cur[j] = next[j] || (j < n && cur[j + 1]) ? 1 : 0;
+        else cur[j] = j < n && next[j + 1] && m(ts[j]) ? 1 : 0;
+      }
+      next = cur;
+    }
+    return next[0] === 1;
+  };
+  return {
+    test: (p: string) => {
+      const ts = p.toLowerCase().split("/").filter((x) => x !== "");
+      return testSegments(ts, ts.length);
+    },
+    testSegments,
+    single: !globstar && ms.length === 1 ? ms[0] : null,
+  };
 }
 
 /**
@@ -160,7 +205,7 @@ export function normalizePattern(p: string): string {
 interface Compiled {
   kind: ExclusionKind;
   pattern: string;
-  re: { test(path: string): boolean };
+  re: Glob;
   segment: boolean;
   /** Indice de nom : un fichier source final n'est pas concerné. */
   sourceExempt: boolean;
@@ -169,7 +214,8 @@ interface Compiled {
 function compile(kind: ExclusionKind, patterns: readonly string[], sourceExempt = false): Compiled[] {
   return patterns.map((p) => {
     // « dossier/** » ou « dossier/ » : le dossier lui-même est exclu (on n'y descend pas).
-    const trimmed = normalizePattern(p).replace(/\/\*\*$/, "").replace(/\/$/, "");
+    // « **/x » (x sans « / ») équivaut à « x » à toute profondeur : testé segment par segment (plus rapide).
+    const trimmed = normalizePattern(p).replace(/\/\*\*$/, "").replace(/\/$/, "").replace(/^(\*\*\/)+(?=[^/]+$)/, "");
     return { kind, pattern: p, re: compileGlob(trimmed), segment: !trimmed.includes("/"), sourceExempt };
   });
 }
@@ -197,14 +243,22 @@ export class ExclusionList {
    */
   match(relPath: string, opts: { isDirectory?: boolean } = {}): ExclusionHit | null {
     const segments = relPath.split("/").filter((s) => s && s !== ".").map(resolvedName);
-    const prefixes = segments.map((_, i) => segments.slice(0, i + 1).join("/"));
+    const lower = segments.map((s) => s.toLowerCase());
     const last = segments.length - 1;
     const lastIsSource = !opts.isDirectory && last >= 0 && isSourceFile(segments[last]);
     let found: Compiled | null = null;
     for (const rule of this.rules) {
-      const hit = rule.segment
-        ? segments.some((s, i) => !(rule.sourceExempt && i === last && lastIsSource) && rule.re.test(s))
-        : prefixes.some((p) => rule.re.test(p));
+      let hit = false;
+      if (rule.segment) {
+        const one = rule.re.single;
+        for (let i = 0; i <= last && !hit; i++) {
+          if (rule.sourceExempt && i === last && lastIsSource) continue;
+          hit = one ? one(lower[i]) : rule.re.testSegments([lower[i]], 1);
+        }
+      } else {
+        // Le chemin lui-même ou l'un de ses parents.
+        for (let n = 1; n <= lower.length && !hit; n++) hit = rule.re.testSegments(lower, n);
+      }
       if (hit && (!found || (found.kind !== "secret" && rule.kind === "secret"))) found = rule;
       if (found?.kind === "secret") break;
     }

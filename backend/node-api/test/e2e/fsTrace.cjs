@@ -2,8 +2,11 @@
 // node-api (toutes les fonctions publiques de fs, fs.promises et leurs variantes Sync qui prennent un chemin :
 // ouverture, lecture, listage, métadonnées, résolution de liens), limité aux chemins sous SOULBAH_FS_TRACE_ROOT.
 // Une ligne JSON par accès dans SOULBAH_FS_TRACE : { op, path }. Chaque lancement de processus (child_process :
-// spawn, exec, execFile, fork et variantes Sync) est aussi tracé, où qu'il ait lieu : { op: "spawn", cmd }. Les imports ESM nommés (import { readFile }
-// from "node:fs/promises") sont resynchronisés (syncBuiltinESMExports) : rien n'échappe à la trace côté Node.
+// spawn, exec, execFile, fork et variantes Sync) est aussi tracé, où qu'il ait lieu : { op: "spawn", cmd, args,
+// cwd } (arguments tronqués à 60 caractères). Chaque connexion réseau sortante (net.Socket#connect : TCP, TLS,
+// fetch/undici, pg) est tracée : { op: "connect", host, port } ou { op: "connect", pipe } (CC LOT 3 : preuve
+// « hors ligne »). Les imports ESM nommés (import { readFile } from "node:fs/promises") sont resynchronisés
+// (syncBuiltinESMExports) : rien n'échappe à la trace côté Node.
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
@@ -66,7 +69,10 @@ if (out && rootEnv) {
     const wrapped = function (cmd, ...rest) {
       try {
         count += 1;
-        writeSync(fd, `${JSON.stringify({ op: "spawn", fn: n, cmd: String(cmd).slice(0, 200) })}\n`);
+        const args = Array.isArray(rest[0]) ? rest[0].slice(0, 20).map((a) => String(a).slice(0, 60)) : [];
+        const opts = rest.find((r) => r && typeof r === "object" && !Array.isArray(r));
+        const cwd = opts && typeof opts.cwd === "string" ? opts.cwd : null;
+        writeSync(fd, `${JSON.stringify({ op: "spawn", fn: n, cmd: String(cmd).slice(0, 200), args, cwd })}\n`);
       } catch {
         /* rien */
       }
@@ -75,6 +81,31 @@ if (out && rootEnv) {
     for (const k of Object.keys(orig)) wrapped[k] = orig[k];
     wrapped.__soulbahTraced = true;
     cp[n] = wrapped;
+  }
+  // Connexions sortantes : toute connexion TCP/TLS/pipe passe par net.Socket#connect (net.connect, tls.connect,
+  // http(s), fetch/undici, pg).
+  const net = require("node:net");
+  const origConnect = net.Socket.prototype.connect;
+  if (!origConnect.__soulbahTraced) {
+    const connect = function (...args) {
+      try {
+        let a = args[0];
+        if (Array.isArray(a)) a = a[0]; // forme interne : [options, callback]
+        let entry = null;
+        if (a && typeof a === "object") entry = a.path ? { pipe: String(a.path).slice(0, 200) } : { host: String(a.host ?? "localhost"), port: Number(a.port) };
+        else if (typeof a === "number" || /^\d+$/.test(String(a))) entry = { host: typeof args[1] === "string" ? args[1] : "localhost", port: Number(a) };
+        else if (typeof a === "string") entry = { pipe: a.slice(0, 200) };
+        if (entry) {
+          count += 1;
+          writeSync(fd, `${JSON.stringify({ op: "connect", ...entry })}\n`);
+        }
+      } catch {
+        /* rien */
+      }
+      return origConnect.apply(this, args);
+    };
+    connect.__soulbahTraced = true;
+    net.Socket.prototype.connect = connect;
   }
   syncBuiltinESMExports();
   process.on("exit", () => {

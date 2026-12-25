@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
+import { retireRepositories } from "../helpers/retireRepositories";
 
 const DB_URL = (process.env.TEST_DATABASE_URL ?? "").trim();
 const RUN = DB_URL !== "";
@@ -131,9 +132,10 @@ describe.skipIf(!RUN)("Project Registry (CC LOT 2) sur Postgres réel", () => {
 
   async function cleanupProject() {
     if (!projectId) return;
-    for (const t of ["project_dependencies", "project_components", "project_versions", "project_environments", "project_repositories"]) {
+    for (const t of ["project_dependencies", "project_components", "project_versions", "project_environments"]) {
       await pool.query(`DELETE FROM soulbah.${t} WHERE project_id = $1`, [projectId]);
     }
+    await retireRepositories(pool, projectId);
   }
 
   function writeFixture(rel: string, content: string) {
