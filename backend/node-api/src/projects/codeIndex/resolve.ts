@@ -442,6 +442,13 @@ export class SymbolResolver {
   resolve(file: IndexedFile, ref: ExtractedRef): string | null {
     if (ref.sql) return this.resolveSql("functions", file, ref);
     if (ref.table || file.language === "sql") return this.resolveSql("tables", file, ref);
+    // CC LOT 5 — composant chargé à la demande : export du module importé dynamiquement.
+    if (ref.module !== undefined) {
+      const target = this.moduleOf(file, { specifier: ref.module, kind: "dynamic", line: ref.line, bindings: [] });
+      if (!target) return null;
+      const r = this.exportOf(target, ref.imported ?? "default");
+      return r ? r.file.symbolIds.get(r.local) ?? null : null;
+    }
     const parts = ref.toName.split(".");
     if (parts[0] === "*" || parts.includes("…")) return null;
     const bindings = this.bindingsOf(file);

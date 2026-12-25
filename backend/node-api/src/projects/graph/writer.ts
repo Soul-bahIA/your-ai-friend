@@ -14,8 +14,8 @@ import { cleanText } from "../codeIndex/types.js";
 import type { ApiModel } from "./apiModel.js";
 import { exposedViaApi, functionRisk, policyRisk, tableKey, type DefRef, type SourceModel } from "./dbModel.js";
 
-type Q = Pick<PoolClient, "query">;
-type Row = Record<string, unknown>;
+export type Q = Pick<PoolClient, "query">;
+export type Row = Record<string, unknown>;
 
 /** Schémas gérés par la plateforme Supabase (jamais par l'application). */
 const SUPABASE_SCHEMAS = new Set(["auth", "storage", "realtime", "graphql", "graphql_public", "supabase_functions", "supabase_migrations", "vault", "pgsodium", "net", "cron", "extensions"]);
@@ -28,7 +28,7 @@ export interface TableWrites {
 }
 export type IntelligenceWrites = Record<string, TableWrites>;
 
-interface Spec {
+export interface Spec {
   table: string;
   /** Colonnes écrites (hors id), avec leur type pour jsonb_to_recordset. */
   cols: [string, string][];
@@ -39,7 +39,7 @@ interface Spec {
 }
 
 /** Valeur comparable (jsonb relu → objet ; bigint relu → texte ; tableaux gardés dans l'ordre ; clés triées). */
-function canon(v: unknown): string {
+export function canon(v: unknown): string {
   if (v === undefined || v === null) return "null";
   if (v instanceof Date) return JSON.stringify(v.toISOString());
   if (typeof v === "bigint") return v.toString();
@@ -48,13 +48,13 @@ function canon(v: unknown): string {
   return JSON.stringify(v);
 }
 
-const keyOf = (spec: Spec, r: Row) => spec.key.map((k) => canon(r[k])).join("\u0000");
+export const keyOf = (spec: Spec, r: Row) => spec.key.map((k) => canon(r[k])).join("\u0000");
 
 /**
  * Synchronise une table : `existing` (lignes de la portée, avec id) → `desired` (sans id). Rend les identifiants
  * par clé (anciens gardés, nouveaux tirés au hasard) et les comptes d'écriture.
  */
-async function sync(q: Q, spec: Spec, existing: Row[], desired: Row[], writes: IntelligenceWrites): Promise<Map<string, string>> {
+export async function sync(q: Q, spec: Spec, existing: Row[], desired: Row[], writes: IntelligenceWrites): Promise<Map<string, string>> {
   const w = (writes[spec.table.replace(/^soulbah\./, "")] ??= { inserted: 0, updated: 0, deleted: 0 });
   const old = new Map(existing.map((r) => [keyOf(spec, r), r]));
   const ids = new Map<string, string>();
@@ -111,9 +111,12 @@ const SPECS = {
   apiDeps: { table: "soulbah.api_dependencies", cols: [["endpoint_id", "uuid"], ["depends_on_kind", "text"], ["depends_on_id", "uuid"], ["depends_on_ref", "text"], ["usage", "text"]], key: ["endpoint_id", "depends_on_kind", "depends_on_id", "depends_on_ref", "usage"] },
 } satisfies Record<string, Spec>;
 
-async function load(q: Q, spec: Spec, where: string, params: unknown[]): Promise<Row[]> {
+export async function load(q: Q, spec: Spec, where: string, params: unknown[]): Promise<Row[]> {
   return (await q.query(`SELECT id, ${spec.cols.map(([c]) => c).join(", ")} FROM ${spec.table} WHERE ${where}`, params)).rows as Row[];
 }
+
+/** Clé d'un endpoint du modèle (service, méthode, chemin complet). */
+export const endpointKey = (e: { service: string; method: string; path: string }) => `${e.service}\u0000${e.method}\u0000${e.path}`;
 
 const text = (s: string | null | undefined, max: number) => (s ? cleanText(s, max) : null);
 
@@ -146,6 +149,8 @@ export interface GraphWriteReport {
   usages: number;
   endpoints: number;
   api_dependencies: number;
+  /** CC LOT 5 — identifiant écrit de chaque endpoint du modèle (« service\0méthode\0chemin ») ; jamais sérialisé. */
+  endpointIds: Map<string, string>;
 }
 
 /**
@@ -156,7 +161,7 @@ export interface GraphWriteReport {
 export async function writeGraph(q: Q, input: GraphWriteInput): Promise<GraphWriteReport> {
   const writes: IntelligenceWrites = {};
   const { projectId, models, now } = input;
-  const report: GraphWriteReport = { writes, sources: [], usages: 0, endpoints: 0, api_dependencies: 0 };
+  const report: GraphWriteReport = { writes, sources: [], usages: 0, endpoints: 0, api_dependencies: 0, endpointIds: new Map() };
 
   // 1. Bases (une par dossier de migrations). Celles d'un dépôt qui n'est plus autorisé (archivé, retiré : son index
   //    est supprimé, il n'est plus consulté) sont des données dérivées périmées : retirées (instantanés compris).
@@ -359,6 +364,10 @@ export async function writeGraph(q: Q, input: GraphWriteInput): Promise<GraphWri
     writes,
   );
   report.endpoints = endpointIds.size;
+  for (const e of input.api.endpoints) {
+    const id = endpointIds.get(keyOf(SPECS.endpoints, { service_id: serviceId(e.service), method: e.method, path: e.path }));
+    if (id) report.endpointIds.set(endpointKey(e), id);
+  }
 
   // 9. Dépendances des endpoints : tables lues / écrites et fonctions SQL appelées, atteintes depuis le
   // gestionnaire par les appels du code, les appels SQL et les corps des fonctions (parcours borné).

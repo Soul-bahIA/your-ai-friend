@@ -79,6 +79,12 @@ export interface ExtractedRef {
    * définition dont le chemin contient ce mot est préférée. Jamais stocké.
    */
   hint?: string;
+  /**
+   * CC LOT 5 — composant chargé à la demande (« const X = lazy(() => import('./pages/X')) ») : module importé et nom
+   * exporté visé (« default » ou celui que choisit « (m) => m.X »). Résolu comme un import ; jamais stocké.
+   */
+  module?: string;
+  imported?: string;
 }
 
 /**
@@ -135,6 +141,11 @@ export interface FileExtraction {
    * après migration pour obtenir le schéma ACTUEL de chaque base. Gardées en mémoire seulement (jamais stockées).
    */
   ddl?: import("../graph/ddl.js").DdlStatement[];
+  /**
+   * CC LOT 5 — interface : arbres de routes du frontend (React Router), appels d'un chemin (API ou navigation).
+   * Gardés en mémoire seulement : le modèle des écrans (graph/uiModel.ts) en est tiré à chaque indexation.
+   */
+  ui?: import("./uiExtract.js").UiExtraction;
 }
 
 // --- bornes et masquage ---------------------------------------------------------------------------------
@@ -174,12 +185,24 @@ export function maskLiterals(s: string): string {
 }
 
 /**
+ * Caractères de contrôle retirés et demi-paires UTF-16 isolées remplacées : un littéral « \u0000 » ou « \uD800 »
+ * écrit dans le code analysé ne doit jamais faire échouer l'écriture (jsonb les refuse).
+ */
+export function wellFormedText(s: string): string {
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
+
+/** Adresse électronique écrite dans le code (jamais conservée dans un chemin, une permission). */
+export const EMAIL_LIKE = /[^\s@/]+@[^\s@/]+\.[a-z]{2,}/i;
+
+/**
  * Texte court extrait du code (signature, documentation) : une ligne, bornée, masquée (secrets reconnus, et
  * contenu des chaînes littérales de 16 caractères ou plus : une signature ne cite jamais une valeur).
  */
 export function cleanText(s: string | null | undefined, max: number): string | null {
   if (!s) return null;
-  const one = s.replace(/\s+/g, " ").trim();
+  const one = wellFormedText(s).replace(/\s+/g, " ").trim();
   if (!one) return null;
   const lit = maskLiterals(one);
   const masked = redactText(lit.length > max * 4 ? lit.slice(0, max * 4) : lit);

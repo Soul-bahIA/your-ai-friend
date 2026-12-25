@@ -99,6 +99,8 @@ export interface ProjectGraph {
   declarations: Set<string>;
   /** Classe d'un fichier par nom qualifié (« fichier\0Classe ») : classOf sans parcourir les homonymes. */
   classes: Map<string, string>;
+  /** CC LOT 5 — références résolues, par symbole appelant (parcours avant : gestionnaire d'endpoint → tables). */
+  outEdges: Map<string, { to: string; kind: string; line: number }[]>;
 }
 
 const cache = new Map<string, ProjectGraph>();
@@ -165,6 +167,7 @@ export async function loadGraph(projectId: string): Promise<ProjectGraph> {
   }
   const refs = (await pool.query("SELECT from_symbol_id, to_symbol_id, to_name, kind, line, target_kind FROM soulbah.code_references WHERE project_id = $1", [projectId])).rows as { from_symbol_id: string; to_symbol_id: string | null; to_name: string; kind: string; line: number; target_kind: string | null }[];
   const inEdges = new Map<string, GEdge[]>();
+  const outEdges = new Map<string, { to: string; kind: string; line: number }[]>();
   const byName = new Map<string, (GEdge & { toName: string; targetKind: string | null })[]>();
   const bases = new Map<string, string[]>();
   const protocols = new Set<string>();
@@ -177,6 +180,9 @@ export async function loadGraph(projectId: string): Promise<ProjectGraph> {
       const l = inEdges.get(r.to_symbol_id) ?? [];
       l.push({ from: r.from_symbol_id, kind: r.kind, line: r.line });
       inEdges.set(r.to_symbol_id, l);
+      const o = outEdges.get(r.from_symbol_id) ?? [];
+      o.push({ to: r.to_symbol_id, kind: r.kind, line: r.line });
+      outEdges.set(r.from_symbol_id, o);
     } else {
       const last = (r.to_name.split(".").pop() ?? r.to_name).toLowerCase();
       // Bibliothèque standard, jamais résolue : « typing.Protocol » et « abc.abstractmethod ».
@@ -208,7 +214,7 @@ export async function loadGraph(projectId: string): Promise<ProjectGraph> {
   const policies = tableIds.length ? ((await pool.query(`SELECT table_id AS "tableId", name, command, risk, definition_symbol_id AS def FROM soulbah.db_policies WHERE table_id = ANY($1::uuid[])`, [tableIds])).rows as ProjectGraph["policies"]) : [];
   const triggers = tableIds.length ? ((await pool.query(`SELECT table_id AS "tableId", name, function_name AS fn, enabled, definition_symbol_id AS def FROM soulbah.db_triggers WHERE table_id = ANY($1::uuid[])`, [tableIds])).rows as ProjectGraph["triggers"]) : [];
   const relations = tableIds.length ? ((await pool.query(`SELECT from_table_id AS "from", to_table_id AS "to", name FROM soulbah.db_relations WHERE to_table_id = ANY($1::uuid[])`, [tableIds])).rows as ProjectGraph["relations"]) : [];
-  const g: ProjectGraph = { projectId, version, loadedMs: Date.now() - t0, nodes, files: gfiles, inEdges, byName, endpoints, tables, functions, policies, triggers, relations, codeNames, bases, declarations: abstract, classes };
+  const g: ProjectGraph = { projectId, version, loadedMs: Date.now() - t0, nodes, files: gfiles, inEdges, byName, endpoints, tables, functions, policies, triggers, relations, codeNames, bases, declarations: abstract, classes, outEdges };
   if (protocols.size) for (const n of nodes.values()) if (n.kind === "method" && !abstract.has(n.id)) {
     const c = classOf(g, n);
     if (c && protocols.has(c.id)) abstract.add(n.id);
@@ -761,4 +767,53 @@ export async function listEndpoints(slug: string, filter: string | null) {
     )
   ).rows;
   return { project: project.slug, endpoints: rows, limited: rows.length === 1000 };
+}
+
+// --- CC LOT 5 : parcours avant (endpoint → tables) ------------------------------------------------------------
+
+const MAX_FORWARD = 3_000;
+const MAX_FORWARD_FILES = 30;
+
+/**
+ * Fichiers du code traversés depuis un gestionnaire d'endpoint jusqu'aux tables lues ou écrites et aux fonctions SQL
+ * appelées (services, dépôts, requêtes) : seuls les symboles SUR un chemin qui atteint la base sont gardés. Les tests
+ * ne sont pas traversés ; une fonction SQL ou une table est un arrêt (leurs migrations sont listées à part).
+ */
+export function backendFiles(g: ProjectGraph, handlerId: string): { files: { path: string; repository: string }[]; capped: boolean } {
+  const start = g.nodes.get(handlerId);
+  if (!start) return { files: [], capped: false };
+  const prev = new Map<string, string | null>([[handlerId, null]]);
+  const order: string[] = [handlerId];
+  const onPath = new Set<string>();
+  let capped = false;
+  const isSql = (n: GNode) => n.kind === "sql_table" || n.kind === "sql_function" || g.files[n.file]?.language === "sql";
+  for (let i = 0; i < order.length; i++) {
+    const id = order[i];
+    for (const e of g.outEdges.get(id) ?? []) {
+      const t = g.nodes.get(e.to);
+      if (!t || g.files[t.file]?.test) continue;
+      if (isSql(t)) {
+        if (e.kind === "read" || e.kind === "write" || e.kind === "call") for (let cur: string | null = id; cur && !onPath.has(cur); cur = prev.get(cur) ?? null) onPath.add(cur);
+        continue;
+      }
+      if (prev.has(e.to) || t.kind === "module") continue;
+      if (e.kind === "reference" && t.kind !== "constant") continue;
+      if (prev.size >= MAX_FORWARD) {
+        capped = true;
+        break;
+      }
+      prev.set(e.to, id);
+      order.push(e.to);
+    }
+  }
+  const seen = new Set<number>();
+  const files: { path: string; repository: string }[] = [];
+  for (const id of order) {
+    if (!onPath.has(id)) continue;
+    const n = g.nodes.get(id)!;
+    if (seen.has(n.file) || files.length >= MAX_FORWARD_FILES) continue;
+    seen.add(n.file);
+    files.push({ path: g.files[n.file].path, repository: g.files[n.file].repository });
+  }
+  return { files, capped };
 }

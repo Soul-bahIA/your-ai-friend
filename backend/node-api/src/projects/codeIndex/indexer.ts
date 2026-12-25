@@ -35,6 +35,8 @@ import { cleanSpecifier, MODULE_LOCAL, TEST_FILE, type FileExtraction, type Lang
 import { buildApiModel, type ComponentRef } from "../graph/apiModel.js";
 import { buildSourceModels, buildSqlCanon, sqlStates, type DefRef, type MigrationInput, type SourceModel } from "../graph/dbModel.js";
 import { writeGraph, type GraphWriteReport, type SymbolFacts } from "../graph/writer.js";
+import { buildUiModel, type UiComponentRef, type UiModel } from "../graph/uiModel.js";
+import { writeUi, type UiWriteReport } from "../graph/uiWriter.js";
 import { fileKey, loadExisting, symbolFingerprint, symbolKey, writeDiff, type Existing, type Rows, type WriteReport } from "./writer.js";
 
 export const INDEX_STOP_REFUSAL = "STOP SOULBAH actif : indexation du code refusée";
@@ -107,6 +109,8 @@ export interface IntelligenceReport {
   api_dependencies: number;
   sql_states: Record<string, number>;
   writes: GraphWriteReport["writes"];
+  /** CC LOT 5 — interfaces : routes, écrans, gardes, appels d'API et navigations (compteurs), écritures. */
+  ui: { model_ms: number; write_ms: number; stats: UiModel["stats"] | null; surfaces: number; routes: number; components: number; calls: number; links: number; navigations: number; writes: UiWriteReport["writes"] };
   /**
    * Graphe NON réécrit, et pourquoi : listage incomplet d'un dépôt (dossier illisible, plafond) ou migration SQL
    * illisible. Le rejeu ne verrait qu'une partie des migrations et effacerait des tables qui existent toujours :
@@ -485,6 +489,10 @@ async function indexRepositories(project: ProjectRow, ctx: { actor: string; user
   let resolveMs = 0;
   let graphMs = 0;
   let graph: GraphWriteReport | null = null;
+  let uiModel: UiModel | null = null;
+  let uiWrite: UiWriteReport | null = null;
+  let uiModelMs = 0;
+  let uiWriteMs = 0;
   let graphSkipped: IntelligenceReport["skipped"] = null;
   let apiStats: IntelligenceReport["api"] | null = null;
 
@@ -555,7 +563,9 @@ async function indexRepositories(project: ProjectRow, ctx: { actor: string; user
 
       // CC LOT 4 — graphe des bases et des API (écarts seulement), dans la même transaction.
       const g0 = Date.now();
-      const components = (await q.query("SELECT id, name, repository_id, path FROM soulbah.project_components WHERE project_id = $1 ORDER BY key", [project.id])).rows.map((c: { id: string; name: string; repository_id: string | null; path: string | null }) => ({ id: c.id, name: c.name, repositoryId: c.repository_id, path: c.path })) as ComponentRef[];
+      const componentRows = (await q.query("SELECT id, name, kind, repository_id, path FROM soulbah.project_components WHERE project_id = $1 ORDER BY key", [project.id])).rows as { id: string; name: string; kind: string; repository_id: string | null; path: string | null }[];
+      const components = componentRows.map((c) => ({ id: c.id, name: c.name, repositoryId: c.repository_id, path: c.path })) as ComponentRef[];
+      const uiComponents: UiComponentRef[] = componentRows.map((c) => ({ id: c.id, name: c.name, kind: c.kind, repositoryId: c.repository_id, path: c.path }));
       const allFiles = reads.flatMap((r) => r.files);
       const api = buildApiModel(allFiles, resolver, components);
       api.endpoints = api.endpoints.filter((e) => writtenSymbols.has(e.handlerId));
@@ -581,6 +591,20 @@ async function indexRepositories(project: ProjectRow, ctx: { actor: string; user
           : null;
       graph = graphSkipped ? null : await writeGraph(q, { projectId: project.id, repositoryIds: repoIds, models, api, idOf: writtenDef, refs: rows.refs, symbols: facts, now });
       graphMs = Date.now() - g0;
+      // CC LOT 5 — interfaces (écrans, gardes, appels, navigations), après les endpoints qu'elles visent.
+      if (graph) {
+        const u0 = Date.now();
+        uiModel = buildUiModel({ files: allFiles, resolver, components: uiComponents, endpoints: api.endpoints, refs: rows.refs, written: writtenSymbols });
+        uiModelMs = Date.now() - u0;
+        const names = new Map<string, string>();
+        for (const f of allFiles) for (const s of f.extraction?.symbols ?? []) {
+          const id = f.symbolIds.get(s.local);
+          if (id) names.set(id, s.name);
+        }
+        const w0 = Date.now();
+        uiWrite = await writeUi(q, { projectId: project.id, repositoryIds: repoIds, model: uiModel, endpoints: api.endpoints, endpointIds: graph.endpointIds, symbolName: (id) => names.get(id) ?? null });
+        uiWriteMs = Date.now() - w0;
+      }
       if (graph) await audit(
         {
           userId: ctx.userId,
@@ -589,7 +613,7 @@ async function indexRepositories(project: ProjectRow, ctx: { actor: string; user
           entity: "project",
           entityId: project.id,
           // Compteurs seulement : aucun nom tiré du projet analysé (dossiers, tables), ni SQL, ni chemin.
-          data: { project: project.slug, databases: graph.sources.map((d) => ({ migrations: d.migrations, tables: d.tables, views: d.views, functions: d.functions, policies: d.policies, triggers: d.triggers, snapshot: d.snapshot })), endpoints: graph.endpoints, table_usages: graph.usages, api_dependencies: graph.api_dependencies, api: api.stats, sql_states: states, writes: graph.writes },
+          data: { project: project.slug, databases: graph.sources.map((d) => ({ migrations: d.migrations, tables: d.tables, views: d.views, functions: d.functions, policies: d.policies, triggers: d.triggers, snapshot: d.snapshot })), endpoints: graph.endpoints, table_usages: graph.usages, api_dependencies: graph.api_dependencies, api: api.stats, sql_states: states, writes: graph.writes, ui: uiModel ? { ...uiModel.stats, writes: uiWrite?.writes ?? {} } : null },
         },
         q,
       );
@@ -647,7 +671,10 @@ async function indexRepositories(project: ProjectRow, ctx: { actor: string; user
   const end = Date.now();
   const timings = { read_extract_ms: readDone - started, resolve_ms: resolveMs, write_ms: end - readDone - resolveMs };
   const g = graph as GraphWriteReport | null;
-  const intelligence: IntelligenceReport = { model_ms: modelMs, graph_write_ms: graphMs, databases: g?.sources ?? [], api: apiStats ?? { routes: 0, endpoints: 0, mounts: 0, mounts_resolved: 0, duplicates: 0, unmounted_roots: 0 }, endpoints: g?.endpoints ?? 0, table_usages: g?.usages ?? 0, api_dependencies: g?.api_dependencies ?? 0, sql_states: states, writes: g?.writes ?? {}, skipped: graphSkipped };
+  // Affectés dans la transaction (fonction rappelée) : le typage ne le voit pas.
+  const um = uiModel as UiModel | null;
+  const uw = uiWrite as UiWriteReport | null;
+  const intelligence: IntelligenceReport = { model_ms: modelMs, graph_write_ms: graphMs, databases: g?.sources ?? [], api: apiStats ?? { routes: 0, endpoints: 0, mounts: 0, mounts_resolved: 0, duplicates: 0, unmounted_roots: 0 }, endpoints: g?.endpoints ?? 0, table_usages: g?.usages ?? 0, api_dependencies: g?.api_dependencies ?? 0, sql_states: states, writes: g?.writes ?? {}, ui: { model_ms: uiModelMs, write_ms: uiWriteMs, stats: um?.stats ?? null, surfaces: uw?.surfaces ?? 0, routes: uw?.routes ?? 0, components: uw?.components ?? 0, calls: uw?.calls ?? 0, links: uw?.links ?? 0, navigations: uw?.navigations ?? 0, writes: uw?.writes ?? {} }, skipped: graphSkipped };
   return { project: project.slug, python, duration_ms: end - started, timings, writes: writes!, repositories: reads.map((r) => reports.get(r.repo.id)!), intelligence };
 }
 

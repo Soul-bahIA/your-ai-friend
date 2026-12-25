@@ -15,7 +15,8 @@
     "proof:cc01": "tsx test/e2e/ccLot1Proof.ts",
     "proof:cc02": "tsx test/e2e/ccLot2Proof.ts",
     "proof:cc03": "tsx test/e2e/ccLot3Proof.ts",
-    "proof:cc04": "tsx test/e2e/ccLot4Proof.ts"
+    "proof:cc04": "tsx test/e2e/ccLot4Proof.ts",
+    "proof:cc05": "tsx test/e2e/ccLot5Proof.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.3.0",

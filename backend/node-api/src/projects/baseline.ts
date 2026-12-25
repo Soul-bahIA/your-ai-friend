@@ -8,6 +8,7 @@
 // seul NOM « .git » dans le listage de la racine ; commit et branche viendront du LOT 7 (Git memory, isolé).
 import path from "node:path";
 import { redactText } from "../v2/security/redactSecrets.js";
+import { wellFormedText } from "./codeIndex/types.js";
 import type { ProjectReader, ReaderJournal } from "./reader.js";
 
 export const MAX_ROUTES = 2_000;
@@ -142,7 +143,7 @@ function tokenLike(segment: string): boolean {
 
 /** Chemin de route : sans requête ni fragment, segments à l'allure de jeton masqués, secrets reconnaissables masqués. */
 export function scrubRoutePath(p: string): string {
-  const noQuery = p.replace(/[?#].*$/, "");
+  const noQuery = wellFormedText(p).replace(/[?#].*$/, "");
   const parts = noQuery.split("/").map((seg) => (tokenLike(seg) ? "[secret masqué]" : seg));
   return scrub(parts.join("/")).slice(0, 300);
 }

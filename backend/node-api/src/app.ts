@@ -42,6 +42,7 @@ import { adminRoutes } from "./routes/admin.js";
 import { projectRoutes } from "./routes/projects.js";
 import { codeRoutes } from "./routes/code.js";
 import { graphRoutes } from "./routes/graph.js";
+import { uiRoutes } from "./routes/ui.js";
 import { refuseAgentOnAdminPaths } from "./trustedCore/requireAdmin.js";
 
 /** Erreurs : 4xx → message explicite ; 5xx → message générique (détail journalisé uniquement). */
@@ -192,6 +193,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   await app.register(projectRoutes); // ← CC LOT 2 : registre des projets (lecture seule)
   await app.register(codeRoutes); // ← CC LOT 3 : index du code (où est défini X, qui l’appelle)
   await app.register(graphRoutes); // ← CC LOT 4 : Code Knowledge Graph (bases, API, analyse d’impact)
+  await app.register(uiRoutes); // ← CC LOT 5 : écrans, appels d’API et parcours utilisateur
 
   return app;
 }

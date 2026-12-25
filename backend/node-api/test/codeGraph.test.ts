@@ -30,6 +30,13 @@ drop function if exists public.old_fn();
 const B1 = "backend1/database/base1-coeur/supabase/migrations";
 const B2 = "backend1/database/base2-activite/migrations";
 
+/** Arêtes « avant » (de → vers) déduites des arêtes entrantes, comme loadGraph. */
+function outEdgesOf(edges: Record<string, { from: string; kind: string; line: number }[]>) {
+  const out = new Map<string, { to: string; kind: string; line: number }[]>();
+  for (const [to, list] of Object.entries(edges)) for (const e of list) out.set(e.from, [...(out.get(e.from) ?? []), { to, kind: e.kind, line: e.line }]);
+  return out;
+}
+
 function migration(p: string, text: string): MigrationInput {
   return { repositoryId: "r1", repositoryName: "repo", path: p, sha256: null, ddl: extractSql(p, text).ddl ?? [] };
 }
@@ -335,6 +342,7 @@ function graph(): ProjectGraph {
     nodes,
     files,
     inEdges: new Map(Object.entries(edges)),
+    outEdges: outEdgesOf(edges),
     byName: new Map([["viewer", [{ from: "svcM", kind: "call", line: 5, toName: "self.content.viewer", targetKind: null }]]]),
     endpoints: new Map([["handler", [{ method: "POST", path: "/internal/rank/top", service: "intelligence", auth: true }]]]),
     tables: [],

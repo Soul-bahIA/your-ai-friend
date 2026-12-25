@@ -15,6 +15,7 @@ import ts from "typescript";
 import path from "node:path";
 import { scrubRoutePath } from "../baseline.js";
 import { looksLikeSql, sqlStringRefs } from "./sqlLex.js";
+import { lazyImportOf, UiCollector, type UiContext } from "./uiExtract.js";
 import {
   cleanName,
   cleanDoc,
@@ -162,6 +163,7 @@ interface PendingName {
 
 const MAX_PENDING_NAMES = 20_000;
 const MAX_SCOPE_WALK = 256;
+const MAX_CONST_INITS = 20_000;
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
   const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
@@ -274,6 +276,12 @@ class TsWalker {
   private readonly rpcWrapperByDecl = new Map<ts.Identifier, string>();
   /** CC LOT 4 — noms nus déclarés localement, reliés après le parcours (bindLocalCalls). */
   private readonly pendingNames: PendingName[] = [];
+  /** CC LOT 5 — interface : arbres de routes, appels d'un chemin (API ou navigation), liens. */
+  private readonly ui = new UiCollector();
+  /** CC LOT 5 — constantes (identifiant déclarant → valeur) : « element={home} » d'une route. */
+  private readonly constInitByDecl = new Map<ts.Identifier, ts.Expression>();
+  /** CC LOT 5 — paramètres (identifiants déclarants) : un chemin préfixé devant un paramètre fait une fonction qui préfixe. */
+  private readonly paramDecls = new WeakSet<ts.Identifier>();
   private truncated = false;
   private depth = 0;
 
@@ -310,7 +318,8 @@ class TsWalker {
     }
     if (this.truncated) module.meta = { ...(module.meta ?? {}), truncated: true };
     if (this.mounts.length) module.meta = { ...(module.meta ?? {}), mounts: this.mounts.slice(0, MAX_MOUNTS_PER_FILE) };
-    return { language: this.language, lineCount: this.lineCount, symbols: this.symbols, refs: [...this.refs.values()], imports: this.imports, exportAliases: this.exportAliases };
+    const ui = this.ui.result();
+    return { language: this.language, lineCount: this.lineCount, symbols: this.symbols, refs: [...this.refs.values()], imports: this.imports, exportAliases: this.exportAliases, ...(ui ? { ui } : {}) };
   }
 
   // --- utilitaires ------------------------------------------------------------------------------------------
@@ -406,6 +415,37 @@ class TsWalker {
     this.refs.set(key, { from, toName, kind, line, ...flags });
   }
 
+  /**
+   * CC LOT 5 — composant chargé à la demande : référence de la constante vers le composant exporté par le module
+   * importé (résolue comme un import ; « qui l'appelle » d'une page montre la route qui la charge).
+   */
+  private addLazyRef(from: string, lazy: { spec: string; imported: string }, line: number) {
+    const toName = lazy.imported === "default" ? from : lazy.imported;
+    const key = `${from}\u0000${toName}\u0000reference\u0000m`;
+    if (this.refs.has(key)) return;
+    if (this.refs.size >= MAX_REFS_PER_FILE) {
+      this.truncated = true;
+      return;
+    }
+    this.refs.set(key, { from, toName, kind: "reference", line, module: lazy.spec, imported: lazy.imported });
+  }
+
+  /** CC LOT 5 — contexte de l'extraction de l'interface : symbole courant, constantes visibles, lignes. */
+  private uiCtx(ctx: Ctx): UiContext {
+    return {
+      sym: ctx.sym,
+      initOf: (name: string) => {
+        const d = this.lookupDecl(ctx.scope, name);
+        return d ? this.constInitByDecl.get(d.node) : undefined;
+      },
+      isParam: (name: string) => {
+        const d = this.lookupDecl(ctx.scope, name);
+        return !!d && this.paramDecls.has(d.node);
+      },
+      line: (n: ts.Node) => this.startLine(n),
+    };
+  }
+
   /** CC LOT 4 — requête SQL écrite dans une chaîne du code : tables visées et fonctions SQL appelées (candidates). */
   private onSqlString(text: string, node: ts.Node, ctx: Ctx) {
     if (ctx.inType || !looksLikeSql(text)) return;
@@ -463,7 +503,10 @@ class TsWalker {
     else if (ts.isCaseBlock(node)) for (const c of node.clauses) this.declareStatements(decls, c.statements);
     else if (ts.isFunctionLike(node)) {
       if ((ts.isFunctionExpression(node) || ts.isClassExpression(node)) && node.name) decls.set(node.name.text, node.name);
-      for (const p of node.parameters) this.declareBinding(decls, p.name);
+      for (const p of node.parameters) {
+        this.declareBinding(decls, p.name);
+        if (ts.isIdentifier(p.name)) this.paramDecls.add(p.name);
+      }
     } else if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
       if (node.initializer && ts.isVariableDeclarationList(node.initializer)) for (const d of node.initializer.declarations) this.declareBinding(decls, d.name);
     } else if (ts.isCatchClause(node)) {
@@ -489,6 +532,8 @@ class TsWalker {
         for (const d of st.declarationList.declarations) {
           this.declareBinding(decls, d.name);
           if (!ts.isIdentifier(d.name)) continue;
+          // CC LOT 5 — « element={home} » : valeur d'une constante, retrouvée par sa déclaration (portée lexicale).
+          if (isConst && d.initializer && this.constInitByDecl.size < MAX_CONST_INITS) this.constInitByDecl.set(d.name, d.initializer);
           const fn = functionInitializer(d.initializer);
           if (fn) this.noteRpcWrapper(d.name, fn);
           else if (isConst) this.recordInstance(d.name, d.initializer);
@@ -787,6 +832,7 @@ class TsWalker {
         if (ctx.inFunction && !ctx.inType && ctx.sym !== MODULE_LOCAL) return this.onLocalVariables(node as ts.VariableStatement, ctx);
         return this.visitChildren(node, ctx);
       case ts.SyntaxKind.ObjectLiteralExpression: {
+        if (!ctx.inType) this.ui.onObjectLiteral(node as ts.ObjectLiteralExpression, this.uiCtx(ctx));
         const owner = this.factoryObjects.get(node);
         if (owner) return this.onFactoryObject(node as ts.ObjectLiteralExpression, owner, ctx);
         return this.visitChildren(node, ctx);
@@ -798,13 +844,21 @@ class TsWalker {
         this.callRef(n.expression, "instantiate", ctx, this.startLine(n));
         return this.visitChildren(node, ctx);
       }
+      // CC LOT 5 — « <Routes> » : arbre de routes de l'interface (le parcours continue : composants référencés).
+      case ts.SyntaxKind.JsxElement:
+        if (!ctx.inType) this.ui.onJsxElement(node as ts.JsxElement, this.uiCtx(ctx));
+        return this.visitChildren(node, ctx);
       case ts.SyntaxKind.JsxOpeningElement:
       case ts.SyntaxKind.JsxSelfClosingElement: {
         const j = node as ts.JsxOpeningElement | ts.JsxSelfClosingElement;
         const tag = j.tagName;
         if ((ts.isIdentifier(tag) && /^[A-Z]/.test(tag.text)) || ts.isPropertyAccessExpression(tag)) this.callRef(tag as ts.Expression, "instantiate", ctx, this.startLine(j));
+        if (!ctx.inType) this.ui.onJsxAttributes(j, this.uiCtx(ctx));
         return this.visitChildren(node, ctx);
       }
+      case ts.SyntaxKind.PropertyAssignment:
+        if (!ctx.inType) this.ui.onPropertyAssignment(node as ts.PropertyAssignment, this.uiCtx(ctx));
+        return this.visitChildren(node, ctx);
       case ts.SyntaxKind.Decorator: {
         const d = node as ts.Decorator;
         const target = ts.isCallExpression(d.expression) ? d.expression.expression : d.expression;
@@ -831,7 +885,19 @@ class TsWalker {
         }
         return this.visitChildren(node, ctx);
       }
+      // CC LOT 5 — chemin rendu par une fonction (lien ou appel fabriqué par un utilitaire).
+      case ts.SyntaxKind.ReturnStatement: {
+        const r = node as ts.ReturnStatement;
+        if (r.expression && !ctx.inType) this.ui.onReturned(r.expression, this.uiCtx(ctx));
+        return this.visitChildren(node, ctx);
+      }
       default:
+        if (ts.isArrowFunction(node) && !ts.isBlock(node.body) && !ctx.inType) {
+          // Corps-expression lu avant d'entrer dans la portée de la flèche : ses propres paramètres comptent comme tels.
+          const own = new Set(node.parameters.flatMap((p) => (ts.isIdentifier(p.name) ? [p.name.text] : [])));
+          const base = this.uiCtx(ctx);
+          this.ui.onReturned(node.body, { ...base, isParam: (n) => own.has(n) || base.isParam(n), initOf: (n) => (own.has(n) ? undefined : base.initOf(n)) });
+        }
         if (ts.isFunctionLike(node)) return this.visitChildren(node, { ...ctx, inFunction: true });
         return this.visitChildren(node, ctx);
     }
@@ -986,10 +1052,14 @@ class TsWalker {
       }
       const name = d.name.text;
       this.recordInit(null, name, d.initializer);
+      // CC LOT 5 — composant chargé à la demande (« lazy(() => import('./p')) ») ; constante « RouteObject[] ».
+      const lazy = isConst ? lazyImportOf(d.initializer) : null;
+      if (isConst) this.ui.onRouteConstant(d, this.uiCtx({ ...ctx, sym: name }));
       const fn = functionInitializer(d.initializer);
       if (fn) {
         const s = this.addSymbol({ local: name, name, kind: this.kindForFunction(name), lineStart: this.startLine(d), lineEnd: this.endLine(d), signature: this.signature(name, fn), exported, docstring: this.doc(d) ?? this.doc(st), parent: null, tokens: [] });
         if (s) this.markFactory(fn, s.local);
+        if (s && lazy) this.addLazyRef(s.local, lazy, this.startLine(d));
         this.visitChildren(d, { ...ctx, sym: s?.local ?? ctx.sym, inFunction: true });
         continue;
       }
@@ -1002,6 +1072,7 @@ class TsWalker {
         continue;
       }
       const s = this.addSymbol({ local: name, name, kind: isConst ? "constant" : "variable", lineStart: this.startLine(d), lineEnd: this.endLine(d), signature: cleanText(`${isConst ? "const" : "let"} ${name}${d.type ? `: ${this.typeText(d.type)}` : ""}`, MAX_SIGNATURE), exported, docstring: this.doc(d) ?? this.doc(st), parent: null, tokens: [] });
+      if (s && lazy) this.addLazyRef(s.local, lazy, this.startLine(d));
       this.visitChildren(d, { ...ctx, sym: s?.local ?? ctx.sym });
     }
   }
@@ -1069,7 +1140,12 @@ class TsWalker {
     // Déclaration de route : app.get('/x', [options,] async (req, reply) => { … }).
     if (receiverName && ts.isPropertyAccessExpression(callee) && HTTP_METHODS.has(callee.name.text)) {
       const first = call.arguments[0];
-      if (first && ts.isStringLiteralLike(first) && first.text.startsWith("/")) return this.onRoute(call, callee, receiverName, first.text, ctx, line);
+      if (first && ts.isStringLiteralLike(first) && first.text.startsWith("/")) {
+        // CC LOT 5 — sans gestionnaire écrit (« api.get('/x') », « instance.post('/x', body) »), c'est peut-être un appel
+        // client : relevé aussi pour l'interface (le modèle ne le relie jamais à sa propre déclaration).
+        if (!ctx.inType && !call.arguments.some((a) => isFunctionLike(unwrap(a)))) this.ui.onCall(call, this.uiCtx(ctx));
+        return this.onRoute(call, callee, receiverName, first.text, ctx, line);
+      }
     }
     // CC LOT 4 — montage d'un plugin de routes : app.register(plugin, { prefix }) ; app.use('/x', router).
     if (receiverName && ts.isPropertyAccessExpression(callee) && (callee.name.text === "register" || callee.name.text === "use") && call.arguments.length) {
@@ -1077,6 +1153,8 @@ class TsWalker {
     }
     // Ligne de l'appel : celle du nom appelé (« .select( » d'une chaîne écrite sur plusieurs lignes).
     const callLine = ts.isPropertyAccessExpression(callee) ? this.startLine(callee.name) : line;
+    // CC LOT 5 — arbre de routes objet, appel d'un chemin (API ou navigation) : relevés, rien n'est consommé.
+    if (!ctx.inType) this.ui.onCall(call, this.uiCtx(ctx));
     this.onDatabaseCall(call, callee, ctx, callLine);
     this.callRef(call.expression, "call", ctx, callLine);
     this.visitChildren(call, ctx);
