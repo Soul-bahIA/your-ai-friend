@@ -52,6 +52,8 @@ export interface RefRow {
   to_name: string;
   kind: string;
   line: number;
+  /** CC LOT 4 — cible SQL (« sql_function », « sql_table ») ; null pour une référence du code. */
+  target_kind: string | null;
 }
 
 export interface DepRow {
@@ -91,8 +93,8 @@ export function symbolFingerprint(parts: unknown[]): string {
 
 export const fileKey = (repositoryId: string, path: string) => `${repositoryId}\u0000${path}`;
 export const symbolKey = (fileId: string, qualifiedName: string, lineStart: number) => `${fileId}\u0000${qualifiedName}\u0000${lineStart}`;
-const refKey = (r: { from_symbol_id: string; to_symbol_id: string | null; to_name: string | null; kind: string; line: number | null }) =>
-  `${r.from_symbol_id}\u0000${r.to_symbol_id ?? ""}\u0000${r.to_name ?? ""}\u0000${r.kind}\u0000${r.line ?? ""}`;
+const refKey = (r: { from_symbol_id: string; to_symbol_id: string | null; to_name: string | null; kind: string; line: number | null; target_kind?: string | null }) =>
+  `${r.from_symbol_id}\u0000${r.to_symbol_id ?? ""}\u0000${r.to_name ?? ""}\u0000${r.kind}\u0000${r.line ?? ""}\u0000${r.target_kind ?? ""}`;
 const depKey = (d: { from_file_id: string; to_file_id: string | null; to_module: string | null; kind: string }) => `${d.from_file_id}\u0000${d.to_file_id ?? ""}\u0000${d.to_module ?? ""}\u0000${d.kind}`;
 
 export interface OldFile {
@@ -183,6 +185,7 @@ const REF_COLS: Column[] = [
   { name: "to_name", type: "text" },
   { name: "kind", type: "text" },
   { name: "line", type: "int" },
+  { name: "target_kind", type: "text" },
 ];
 const DEP_COLS: Column[] = [
   { name: "id", type: "uuid" },
@@ -232,7 +235,7 @@ export async function writeDiff(q: Queryable, repoIds: string[], existing: Exist
   // Références : la ligne entière est la clé.
   const oldRefs = (
     await q.query(
-      `SELECT r.id, r.from_symbol_id, r.to_symbol_id, r.to_name, r.kind, r.line, s.file_id FROM soulbah.code_references r
+      `SELECT r.id, r.from_symbol_id, r.to_symbol_id, r.to_name, r.kind, r.line, r.target_kind, s.file_id FROM soulbah.code_references r
        JOIN soulbah.code_symbols s ON s.id = r.from_symbol_id JOIN soulbah.code_files f ON f.id = s.file_id
        WHERE f.repository_id = ANY($1::uuid[])`,
       [repoIds],

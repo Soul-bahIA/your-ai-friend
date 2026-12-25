@@ -7,9 +7,14 @@
 // Références : appels, « new », éléments JSX, héritage, décorateurs, et usages d'une liaison de module (fonction
 // importée passée en argument : « app.register(routesCanaux) »). Les appels très courants sur des valeurs locales
 // (« tableau.map », « texte.trim ») et les globales du langage (console, JSON, Math…) ne sont pas retenus.
+//
+// CC LOT 4 : accès aux bases (fonctions SQL appelées par « rpc », tables lues / écrites par « .from('t') » ou par du
+// SQL écrit dans une chaîne), préfixes et montages des routes (« register(plugin, { prefix }) », « use('/x', r) »),
+// gardes déclarées par les options d'une route (authentification, limitation de débit). Rien n'est exécuté.
 import ts from "typescript";
 import path from "node:path";
 import { scrubRoutePath } from "../baseline.js";
+import { looksLikeSql, sqlStringRefs } from "./sqlLex.js";
 import {
   cleanName,
   cleanDoc,
@@ -18,6 +23,7 @@ import {
   maskLiterals,
   MAX_DOCSTRING,
   MAX_IMPORTS_PER_FILE,
+  MAX_MOUNTS_PER_FILE,
   MAX_REFS_PER_FILE,
   MAX_SIGNATURE,
   MAX_SYMBOLS_PER_FILE,
@@ -30,6 +36,7 @@ import {
   type FileExtraction,
   type Language,
   type RefKind,
+  type RouteMount,
   tokenLooksSecret,
   type SymbolKind,
 } from "./types.js";
@@ -38,6 +45,40 @@ export const TS_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".js
 
 const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "options", "head", "all"]);
 const ROUTE_RECEIVERS = new Set(["app", "router", "fastify", "server", "instance", "api", "routes", "r"]);
+
+// CC LOT 4 — accès aux bases depuis le code.
+/** Nom de fonction SQL appelable (« nom » ou « schéma.nom ») : jamais une URL, un chemin ou une phrase. */
+const SQL_NAME = /^[A-Za-z_][\w$]{0,62}(?:\.[A-Za-z_][\w$]{0,62})?$/;
+const TABLE_NAME = /^[A-Za-z_][\w$]{0,62}$/;
+/** Méthode qui suit « .from('t') » (supabase-js, knex…) : lecture ou écriture de la table. */
+const TABLE_METHODS: Record<string, RefKind> = { select: "read", insert: "write", update: "write", upsert: "write", delete: "write" };
+/** Gardes de route : noms qui exigent une session (vrai) ou l'ouvrent aux visiteurs (faux). Jamais deviné au-delà. */
+const AUTH_REQUIRED = /^(auth|authenticate|authenticated|requireAuth|requireUser|requireLogin|requireSession|ensureAuth|ensureAuthenticated|ensureLoggedIn|verifyJwt|verifyToken|jwtVerify|isAuthenticated|sensitive|requireAdmin|adminOnly|protect|protected|requireInternal|internalOnly)$/i;
+const AUTH_OPTIONAL = /^(open|optional|optionalAuth|public|publicRoute|perVisitor|anonymous|noAuth|unauthenticated)$/i;
+const RATE_LIMIT = /rate_?limit/i;
+const MAX_GUARD_NAMES = 40;
+
+/** Préfixe + chemin (« /v1 » + « /posts » → « /v1/posts ») ; jamais de « // ». */
+export function joinRoutePath(prefix: string, p: string): string {
+  const lead = (x: string) => (x && !x.startsWith("/") ? `/${x}` : x); // « prefix: 'v2' » vaut « /v2 »
+  if (!prefix) return lead(p) || "/";
+  const a = lead(prefix).replace(/\/+$/, "");
+  if (!p || p === "/") return a || "/";
+  return `${a}${p.startsWith("/") ? "" : "/"}${p}`;
+}
+
+/** Indice de base d'un appel (« core.base1.rpc » → « base1 », « clientFor(t).rpc » → « clientfor »). */
+function receiverHint(e: ts.Expression): string | undefined {
+  const r = unwrap(e);
+  let name: string | null = null;
+  if (ts.isIdentifier(r)) name = r.text;
+  else if (ts.isPropertyAccessExpression(r)) name = r.name.text;
+  else if (ts.isCallExpression(r)) {
+    const c = calleeName(r.expression);
+    name = c ? c.member ?? c.root : null;
+  }
+  return name && name.length <= 40 ? name.toLowerCase() : undefined;
+}
 
 /** Globales du langage et des tests : leurs appels ne sont pas des appels du projet (sauf si redéfinies). */
 const BUILTIN_ROOTS = new Set([
@@ -91,7 +132,36 @@ interface Ctx {
   inFunction: boolean;
   /** À l'intérieur d'un type (identifiants comptés, aucune référence). */
   inType: boolean;
+  /** CC LOT 4 — portée lexicale courante (blocs, fonctions et leurs paramètres, boucles, « catch »). */
+  scope: Scope | null;
 }
+
+/**
+ * CC LOT 4 — une portée lexicale : noms déclarés dans un bloc (hissés : fonctions, classes, let/const/var, motifs de
+ * déstructuration), une fonction (paramètres), une boucle (« for (const x of …) »), un « catch ». Chaque nom renvoie à
+ * l'identifiant qui le déclare : un appel ou une valeur est relié à la déclaration la plus proche (masquage).
+ * Limite : un « var » déclaré dans un bloc imbriqué est vu comme local à ce bloc (et non à toute la fonction).
+ */
+interface Scope {
+  decls: Map<string, ts.Identifier>;
+  parent: Scope | null;
+  /** Portée du module : ses noms restent résolus comme avant (imports, symboles de premier niveau). */
+  root: boolean;
+}
+
+/** Référence par nom nu vers une déclaration locale : reliée après le parcours (une fonction hissée peut suivre son usage). */
+interface PendingName {
+  from: string;
+  name: string;
+  kind: RefKind;
+  line: number;
+  decl: ts.Identifier;
+  /** Usage en valeur (« preHandler: requireAuthor ») : rien n'est gardé si la déclaration n'est pas une fonction locale. */
+  valueOnly: boolean;
+}
+
+const MAX_PENDING_NAMES = 20_000;
+const MAX_SCOPE_WALK = 256;
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
   const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
@@ -186,6 +256,24 @@ class TsWalker {
   private readonly importBindings = new Set<string>();
   private readonly consumed = new WeakSet<ts.Node>();
   private readonly isComponentFile: boolean;
+  /** CC LOT 4 — receveurs de routes visibles ici (paramètre d'un plugin écrit sur place) → préfixe connu. */
+  private readonly receiverPrefix = new Map<string, string>();
+  /** Montages de plugins de routes (register / use) : chemins complets calculés par graph/apiModel.ts. */
+  private readonly mounts: RouteMount[] = [];
+  /** Noms lus dans l'initialisation d'une variable (« const guard = g.auth(RATE_LIMITS.x) ») : symbole + nom → noms. */
+  private readonly localInits = new Map<string, string[]>();
+  /** Appels « .from('t') » déjà rattachés à leur lecture / écriture (« .from('t').select() »). */
+  private readonly tableCalls = new WeakSet<ts.Node>();
+  /** CC LOT 4 — fonctions locales nommées (« const requireReadable = async () => … » dans un plugin) : identifiant déclarant → symbole créé. */
+  private readonly localFnByDecl = new Map<ts.Identifier, string>();
+  /** CC LOT 4 — constante initialisée par une fabrique ou une classe du module (« const svc = createX(core) ») : identifiant déclarant → nom appelé. */
+  private readonly instanceByDecl = new Map<ts.Identifier, string>();
+  /** CC LOT 4 — objets rendus par une fonction de premier niveau (« return { send() {…} } ») → symbole de la fabrique. */
+  private readonly factoryObjects = new WeakMap<ts.Node, string>();
+  /** CC LOT 4 — enveloppes d'un appel RPC (« const svc = (fn, a) => core.base1.rpcService(fn, a) ») : identifiant déclarant → base suggérée (« - » : aucune). */
+  private readonly rpcWrapperByDecl = new Map<ts.Identifier, string>();
+  /** CC LOT 4 — noms nus déclarés localement, reliés après le parcours (bindLocalCalls). */
+  private readonly pendingNames: PendingName[] = [];
   private truncated = false;
   private depth = 0;
 
@@ -204,8 +292,11 @@ class TsWalker {
     const moduleName = path.posix.basename(this.file);
     this.addSymbol({ local: MODULE_LOCAL, name: moduleName, kind: "module", lineStart: 1, lineEnd: Math.max(1, this.lineCount), signature: null, exported: false, docstring: null, parent: null, tokens: [] });
     this.collectModuleBindings();
-    const ctx: Ctx = { sym: MODULE_LOCAL, cls: null, inFunction: false, inType: false };
+    const root: Scope = { decls: new Map(), parent: null, root: true };
+    this.declareStatements(root.decls, this.sf.statements);
+    const ctx: Ctx = { sym: MODULE_LOCAL, cls: null, inFunction: false, inType: false, scope: root };
     for (const st of this.sf.statements) this.visit(st, ctx, this.sf);
+    this.bindLocalCalls();
     for (const [exported, local] of Object.entries(this.exportAliases)) {
       const s = this.symbolByLocal.get(local);
       if (s) s.exported = true;
@@ -218,6 +309,7 @@ class TsWalker {
       this.truncated = true;
     }
     if (this.truncated) module.meta = { ...(module.meta ?? {}), truncated: true };
+    if (this.mounts.length) module.meta = { ...(module.meta ?? {}), mounts: this.mounts.slice(0, MAX_MOUNTS_PER_FILE) };
     return { language: this.language, lineCount: this.lineCount, symbols: this.symbols, refs: [...this.refs.values()], imports: this.imports, exportAliases: this.exportAliases };
   }
 
@@ -289,18 +381,270 @@ class TsWalker {
     return s;
   }
 
-  private addRef(from: string, toName: string, kind: RefKind, line: number, sql = false) {
-    const key = `${from}\u0000${toName}\u0000${kind}`;
+  private addRef(from: string, toName: string, kind: RefKind, line: number, extra: Pick<ExtractedRef, "sql" | "sqlCandidate" | "table" | "tableCandidate" | "hint"> = {}) {
+    // Une référence SQL (fonction, table) et un appel du code de même nom restent distincts.
+    const key = `${from}\u0000${toName}\u0000${kind}\u0000${extra.sql ? "s" : extra.table ? "t" : ""}`;
     const prev = this.refs.get(key);
     if (prev) {
       if (line < prev.line) prev.line = line;
+      // Un appel certain (« .rpc('f') ») l'emporte sur un candidat (« f( » dans une chaîne SQL).
+      if (prev.sqlCandidate && !extra.sqlCandidate) delete prev.sqlCandidate;
+      if (prev.tableCandidate && !extra.tableCandidate) delete prev.tableCandidate;
+      if (!prev.hint && extra.hint) prev.hint = extra.hint;
       return;
     }
     if (this.refs.size >= MAX_REFS_PER_FILE) {
       this.truncated = true;
       return;
     }
-    this.refs.set(key, { from, toName, kind, line, ...(sql ? { sql: true } : {}) });
+    const flags: Partial<ExtractedRef> = {};
+    if (extra.sql) flags.sql = true;
+    if (extra.sqlCandidate) flags.sqlCandidate = true;
+    if (extra.table) flags.table = true;
+    if (extra.tableCandidate) flags.tableCandidate = true;
+    if (extra.hint) flags.hint = extra.hint;
+    this.refs.set(key, { from, toName, kind, line, ...flags });
+  }
+
+  /** CC LOT 4 — requête SQL écrite dans une chaîne du code : tables visées et fonctions SQL appelées (candidates). */
+  private onSqlString(text: string, node: ts.Node, ctx: Ctx) {
+    if (ctx.inType || !looksLikeSql(text)) return;
+    const s = sqlStringRefs(text, this.startLine(node));
+    for (const t of s.tables) this.addRef(ctx.sym, t.name, t.kind, t.line, { table: true, tableCandidate: true });
+    for (const c of s.calls) this.addRef(ctx.sym, c.name, "call", c.line, { sql: true, sqlCandidate: true });
+  }
+
+  /** Noms lus dans une expression (bornés) : gardes d'une route, initialisation d'une variable. */
+  private namesIn(e: ts.Node, out: string[], depth = 0) {
+    if (out.length >= MAX_GUARD_NAMES || depth > 8) return;
+    if (ts.isIdentifier(e)) {
+      out.push(e.text);
+      return;
+    }
+    if (ts.isFunctionLike(e)) return; // le corps d'un gestionnaire n'est pas une garde
+    ts.forEachChild(e, (c) => this.namesIn(c, out, depth + 1));
+  }
+
+  /** Initialisation d'une variable vue depuis `sym` : symbole courant, puis ses conteneurs (plugin → route), puis le module. */
+  private initNames(sym: string, name: string): string[] | undefined {
+    let cur: string | null = sym;
+    for (let i = 0; i < 6 && cur; i++) {
+      const found = this.localInits.get(`${cur}\u0000${name}`);
+      if (found) return found;
+      cur = this.symbolByLocal.get(cur)?.parent ?? null;
+    }
+    return this.localInits.get(`\u0000${name}`);
+  }
+
+  private recordInit(sym: string | null, name: string, init: ts.Expression | undefined) {
+    if (!init || isFunctionLike(unwrap(init)) || this.localInits.size >= 5_000) return;
+    const names: string[] = [];
+    this.namesIn(init, names);
+    if (names.length) this.localInits.set(`${sym ?? ""}\u0000${name}`, names);
+  }
+
+  // --- portées lexicales (CC LOT 4) ------------------------------------------------------------------------
+
+  /** Déclaration la plus proche d'un nom, de la portée courante vers le module ; null : nom global ou inconnu. */
+  private lookupDecl(scope: Scope | null, name: string): { node: ts.Identifier; root: boolean } | null {
+    let s = scope;
+    for (let i = 0; s && i < MAX_SCOPE_WALK; i++, s = s.parent) {
+      const d = s.decls.get(name);
+      if (d) return { node: d, root: s.root };
+    }
+    return null;
+  }
+
+  /** Portée ouverte par un nœud (bloc, fonction, boucle, « catch », expression de classe nommée), ou null. */
+  private scopeFor(node: ts.Node, ctx: Ctx): Scope | null {
+    if (ctx.inType) return null;
+    const decls = new Map<string, ts.Identifier>();
+    if (ts.isBlock(node) || ts.isModuleBlock(node)) this.declareStatements(decls, node.statements);
+    else if (ts.isCaseBlock(node)) for (const c of node.clauses) this.declareStatements(decls, c.statements);
+    else if (ts.isFunctionLike(node)) {
+      if ((ts.isFunctionExpression(node) || ts.isClassExpression(node)) && node.name) decls.set(node.name.text, node.name);
+      for (const p of node.parameters) this.declareBinding(decls, p.name);
+    } else if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+      if (node.initializer && ts.isVariableDeclarationList(node.initializer)) for (const d of node.initializer.declarations) this.declareBinding(decls, d.name);
+    } else if (ts.isCatchClause(node)) {
+      if (node.variableDeclaration) this.declareBinding(decls, node.variableDeclaration.name);
+    } else if (ts.isClassExpression(node) && node.name) decls.set(node.name.text, node.name);
+    else return null;
+    return { decls, parent: ctx.scope, root: false };
+  }
+
+  /** Noms déclarés par des instructions (hissés au début de leur bloc) ; fabriques et enveloppes RPC notées au passage. */
+  private declareStatements(decls: Map<string, ts.Identifier>, statements: ts.NodeArray<ts.Statement>) {
+    for (const st of statements) {
+      if (ts.isFunctionDeclaration(st) && st.name) {
+        // Surcharges : la déclaration qui porte un corps l'emporte sur les signatures.
+        if (!decls.has(st.name.text) || st.body) decls.set(st.name.text, st.name);
+        this.noteRpcWrapper(st.name, st);
+      } else if ((ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) && st.name) {
+        if (!decls.has(st.name.text)) decls.set(st.name.text, st.name);
+      } else if (ts.isModuleDeclaration(st) && ts.isIdentifier(st.name)) {
+        if (!decls.has(st.name.text)) decls.set(st.name.text, st.name);
+      } else if (ts.isVariableStatement(st)) {
+        const isConst = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
+        for (const d of st.declarationList.declarations) {
+          this.declareBinding(decls, d.name);
+          if (!ts.isIdentifier(d.name)) continue;
+          const fn = functionInitializer(d.initializer);
+          if (fn) this.noteRpcWrapper(d.name, fn);
+          else if (isConst) this.recordInstance(d.name, d.initializer);
+        }
+      } else if (ts.isImportDeclaration(st) && st.importClause) {
+        const c = st.importClause;
+        if (c.name) decls.set(c.name.text, c.name);
+        if (c.namedBindings) {
+          if (ts.isNamespaceImport(c.namedBindings)) decls.set(c.namedBindings.name.text, c.namedBindings.name);
+          else for (const el of c.namedBindings.elements) decls.set(el.name.text, el.name);
+        }
+      } else if (ts.isImportEqualsDeclaration(st)) decls.set(st.name.text, st.name);
+    }
+  }
+
+  /** Noms d'un motif de liaison (« x », « { a, b: { c } } », « [d, ...e] »), bornés. */
+  private declareBinding(decls: Map<string, ts.Identifier>, name: ts.BindingName, depth = 0) {
+    if (ts.isIdentifier(name)) {
+      if (!decls.has(name.text)) decls.set(name.text, name);
+      return;
+    }
+    if (depth > 16) return;
+    for (const el of name.elements) if (!ts.isOmittedExpression(el)) this.declareBinding(decls, el.name, depth + 1);
+  }
+
+  /**
+   * Nom nu déclaré localement (paramètre, variable, fonction d'un bloc) : mis de côté, relié après le parcours à la
+   * fonction locale qu'il désigne, s'il en désigne une. Rend faux si le nom n'est pas local (module, global).
+   */
+  private pendName(ctx: Ctx, from: string, name: string, kind: RefKind, line: number, valueOnly: boolean): boolean {
+    const d = this.lookupDecl(ctx.scope, name);
+    if (!d || d.root) return false;
+    if (this.pendingNames.length >= MAX_PENDING_NAMES) {
+      this.truncated = true;
+      return false;
+    }
+    this.pendingNames.push({ from, name, kind, line, decl: d.node, valueOnly });
+    return true;
+  }
+
+  /**
+   * CC LOT 4 — `const x = fabrique(…)` / `new Classe(…)` / `await fabrique(…)`, la fabrique ou la classe étant une liaison
+   * du module (import ou définition de premier niveau) : « x.m() » devient « fabrique.m », que la résolution relie à la
+   * méthode rendue par la fabrique ou à la méthode de la classe. Seulement pour une constante (jamais réaffectée).
+   */
+  private recordInstance(name: ts.Identifier, init: ts.Expression | undefined) {
+    if (!init || this.instanceByDecl.size >= 5_000) return;
+    let e = unwrap(init);
+    if (ts.isAwaitExpression(e)) e = unwrap(e.expression);
+    const callee = ts.isCallExpression(e) || ts.isNewExpression(e) ? unwrap(e.expression) : null;
+    if (callee && ts.isIdentifier(callee) && callee.text !== "require" && this.moduleBindings.has(callee.text)) this.instanceByDecl.set(name, callee.text);
+  }
+
+  /**
+   * CC LOT 4 — fonction nommée déclarée dans le corps d'un symbole : symbole à part (« plugin.requireReadable »), enfant de
+   * son conteneur ; les appels qu'elle contient lui sont attribués, et non plus à tout le conteneur.
+   */
+  private localFunction(name: ts.Identifier, decl: ts.FunctionDeclaration | ts.VariableDeclaration, fn: ts.SignatureDeclaration, ctx: Ctx) {
+    this.token(ctx.sym, name.text);
+    const s = this.addSymbol({ local: `${ctx.sym}.${name.text}`, name: name.text, kind: this.kindForFunction(name.text), lineStart: this.startLine(decl), lineEnd: this.endLine(decl), signature: this.signature(name.text, fn), exported: false, docstring: this.doc(decl), parent: ctx.sym, tokens: [] });
+    if (s) this.localFnByDecl.set(name, s.local);
+    if (s && ts.isFunctionDeclaration(decl)) this.markFactory(decl, s.local);
+    else if (s && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) this.markFactory(fn, s.local);
+    this.visitChildren(decl, { ...ctx, sym: s?.local ?? ctx.sym, inFunction: true });
+  }
+
+  /**
+   * Fonction qui transmet son paramètre comme nom de la fonction appelée par un RPC (« (fn, args) => x.rpcService(fn,
+   * args) ») : ses appels nommés sur place (« svc('notify_turn_event') ») sont des appels de fonctions SQL.
+   * Un RPC qui nomme déjà sa fonction (« (id) => x.rpc('notify', id) ») n'en fait pas une enveloppe.
+   */
+  private noteRpcWrapper(name: ts.Identifier, fn: ts.SignatureDeclaration & { body?: ts.Node }) {
+    if (!fn.body || this.rpcWrapperByDecl.size >= 1_000) return;
+    const params = new Set(fn.parameters.map((p) => (ts.isIdentifier(p.name) ? p.name.text : "")).filter(Boolean));
+    if (!params.size) return;
+    let seen = 0;
+    let hint: string | null = null;
+    const scan = (n: ts.Node): boolean => {
+      if (++seen > 2_000) return false;
+      if (ts.isCallExpression(n)) {
+        const c = unwrap(n.expression);
+        const fname = ts.isPropertyAccessExpression(c) ? c.name.text : ts.isIdentifier(c) ? c.text : null;
+        const firstArgs = n.arguments.slice(0, 2).map(unwrap);
+        if (fname && /^rpc/i.test(fname) && !firstArgs.some((a) => ts.isStringLiteralLike(a)) && firstArgs.some((a) => ts.isIdentifier(a) && params.has(a.text))) {
+          hint = (ts.isPropertyAccessExpression(c) ? receiverHint(c.expression) : undefined) ?? "-";
+          return true;
+        }
+      }
+      if (n !== fn.body && ts.isFunctionLike(n)) return false;
+      return !!ts.forEachChild(n, (ch) => (scan(ch) ? true : undefined));
+    };
+    if (scan(fn.body) && hint) this.rpcWrapperByDecl.set(name, hint);
+  }
+
+  /** Objets littéraux rendus par le corps propre d'une fonction (pas par ses fonctions imbriquées). */
+  private markFactory(fn: ts.FunctionLikeDeclaration, owner: string) {
+    const body = fn.body;
+    if (!body) return;
+    if (!ts.isBlock(body)) {
+      const e = unwrap(body);
+      if (ts.isObjectLiteralExpression(e)) this.factoryObjects.set(e, owner);
+      return;
+    }
+    const scan = (n: ts.Node, depth: number) => {
+      if (depth > 16) return;
+      if (ts.isReturnStatement(n)) {
+        const e = n.expression ? unwrap(n.expression) : null;
+        if (e && ts.isObjectLiteralExpression(e)) this.factoryObjects.set(e, owner);
+        return;
+      }
+      // Instructions seulement : une fonction imbriquée rend ses propres objets.
+      if (!(ts.isStatement(n) || ts.isCaseBlock(n) || ts.isCaseClause(n) || ts.isDefaultClause(n) || ts.isCatchClause(n)) || ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) return;
+      ts.forEachChild(n, (c) => scan(c, depth + 1));
+    };
+    for (const st of body.statements) scan(st, 0);
+  }
+
+  /** Objet rendu par une fabrique : une méthode par propriété-fonction (« createX.send »), enfant de la fabrique. */
+  private onFactoryObject(obj: ts.ObjectLiteralExpression, owner: string, ctx: Ctx) {
+    const exported = this.symbolByLocal.get(owner)?.exported ?? false;
+    for (const p of obj.properties) {
+      const pname = p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : null;
+      const fn = ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? functionInitializer(p.initializer) : null;
+      if (pname && fn) {
+        const m = this.addSymbol({ local: `${owner}.${pname}`, name: pname, kind: "method", lineStart: this.startLine(p), lineEnd: this.endLine(p), signature: this.signature(pname, fn), exported, docstring: this.doc(p), parent: owner, tokens: [] });
+        this.visitChildren(p, { ...ctx, sym: m?.local ?? ctx.sym, inFunction: true });
+      } else this.visit(p, ctx, obj);
+    }
+  }
+
+  /**
+   * CC LOT 4 — noms nus déclarés localement, reliés après le parcours (une déclaration « function » est hissée : elle
+   * peut suivre son usage) à la déclaration la plus proche dans la portée lexicale : fonction locale → son symbole ;
+   * autre déclaration locale (paramètre, variable) → le nom tel qu'écrit pour un appel, rien pour une valeur.
+   */
+  private bindLocalCalls() {
+    for (const p of this.pendingNames) {
+      const local = this.localFnByDecl.get(p.decl);
+      if (local) {
+        if (local !== p.from) this.addRef(p.from, local, p.kind, p.line);
+      } else if (!p.valueOnly) this.addRef(p.from, p.name, p.kind, p.line);
+    }
+  }
+
+  /**
+   * Authentification et limitation de débit déclarées par les options d'une route (« g.auth(RATE_LIMITS.post) »,
+   * « { preHandler: [app.authenticate] } », variable « guard » initialisée plus haut) : vrai, faux, ou null
+   * (rien de reconnu : jamais deviné).
+   */
+  private guardFlags(opts: ts.Expression[], ctx: Ctx): { auth: boolean | null; rateLimited: boolean | null } {
+    const names: string[] = [];
+    for (const o of opts) this.namesIn(o, names);
+    for (const n of [...names]) for (const x of this.initNames(ctx.sym, n) ?? []) if (names.length < MAX_GUARD_NAMES * 2) names.push(x);
+    const auth = names.some((n) => AUTH_REQUIRED.test(n)) ? true : names.some((n) => AUTH_OPTIONAL.test(n)) ? false : null;
+    const rateLimited = names.some((n) => RATE_LIMIT.test(n)) ? true : null;
+    return { auth, rateLimited };
   }
 
   private token(sym: string, t: string) {
@@ -322,6 +666,8 @@ class TsWalker {
           if (ts.isIdentifier(d.name)) {
             const init = d.initializer ? unwrap(d.initializer) : undefined;
             if (functionInitializer(d.initializer) || (init && (ts.isClassExpression(init) || ts.isObjectLiteralExpression(init)))) this.moduleBindings.add(d.name.text);
+            // CC LOT 4 — requête SQL en constante (« const SQL_FEED = `SELECT … FROM t` ») : son usage est suivi.
+            else if (init && (ts.isStringLiteralLike(init) || ts.isTemplateExpression(init)) && looksLikeSql(ts.isTemplateExpression(init) ? init.head.text + init.templateSpans.map((s) => ` NULL ${s.literal.text}`).join("") : init.text)) this.moduleBindings.add(d.name.text);
             if (init && ts.isCallExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === "require") {
               this.moduleBindings.add(d.name.text);
               this.importBindings.add(d.name.text);
@@ -361,7 +707,9 @@ class TsWalker {
     }
     this.depth += 1;
     try {
-      ts.forEachChild(node, (child) => this.visit(child, ctx, node));
+      const scope = this.scopeFor(node, ctx);
+      const inner = scope ? { ...ctx, scope } : ctx;
+      ts.forEachChild(node, (child) => this.visit(child, inner, node));
     } finally {
       this.depth -= 1;
     }
@@ -411,8 +759,10 @@ class TsWalker {
             parent: null,
             tokens: [],
           });
+          if (s) this.markFactory(f, s.local);
           return this.visitChildren(f, { ...ctx, sym: s?.local ?? ctx.sym, inFunction: true });
         }
+        if (ctx.inFunction && !ctx.inType && ctx.sym !== MODULE_LOCAL && f.name && f.body) return this.localFunction(f.name, f, f, ctx);
         return this.visitChildren(node, { ...ctx, inFunction: true });
       }
       case ts.SyntaxKind.ClassDeclaration: {
@@ -434,7 +784,13 @@ class TsWalker {
       }
       case ts.SyntaxKind.VariableStatement:
         if (topLevel) return this.onTopLevelVariables(node as ts.VariableStatement, ctx);
+        if (ctx.inFunction && !ctx.inType && ctx.sym !== MODULE_LOCAL) return this.onLocalVariables(node as ts.VariableStatement, ctx);
         return this.visitChildren(node, ctx);
+      case ts.SyntaxKind.ObjectLiteralExpression: {
+        const owner = this.factoryObjects.get(node);
+        if (owner) return this.onFactoryObject(node as ts.ObjectLiteralExpression, owner, ctx);
+        return this.visitChildren(node, ctx);
+      }
       case ts.SyntaxKind.CallExpression:
         return this.onCall(node as ts.CallExpression, ctx);
       case ts.SyntaxKind.NewExpression: {
@@ -458,6 +814,23 @@ class TsWalker {
       case ts.SyntaxKind.ExpressionStatement:
         if (topLevel && this.onCommonJsExport(node as ts.ExpressionStatement, ctx)) return;
         return this.visitChildren(node, ctx);
+      // CC LOT 4 — SQL écrit dans une chaîne ou un gabarit (« `SELECT … FROM t WHERE id = ${id}` »).
+      case ts.SyntaxKind.StringLiteral:
+      case ts.SyntaxKind.NoSubstitutionTemplateLiteral:
+        this.onSqlString((node as ts.StringLiteralLike).text, node, ctx);
+        return;
+      case ts.SyntaxKind.TemplateExpression: {
+        const t = node as ts.TemplateExpression;
+        this.onSqlString(t.head.text + t.templateSpans.map((s) => ` NULL ${s.literal.text}`).join(""), node, ctx);
+        return this.visitChildren(node, ctx);
+      }
+      case ts.SyntaxKind.VariableDeclaration: {
+        const d = node as ts.VariableDeclaration;
+        if (ts.isIdentifier(d.name) && !ctx.inType) {
+          this.recordInit(ctx.sym, d.name.text, d.initializer);
+        }
+        return this.visitChildren(node, ctx);
+      }
       default:
         if (ts.isFunctionLike(node)) return this.visitChildren(node, { ...ctx, inFunction: true });
         return this.visitChildren(node, ctx);
@@ -467,7 +840,11 @@ class TsWalker {
   private onIdentifier(node: ts.Identifier | ts.PrivateIdentifier, ctx: Ctx, parent: ts.Node | undefined) {
     this.token(ctx.sym, node.text);
     if (ctx.inType || !ts.isIdentifier(node) || this.consumed.has(node)) return;
-    if (!this.moduleBindings.has(node.text)) return;
+    // CC LOT 4 — nom déclaré localement (portée lexicale) : peut-être une fonction locale passée en valeur
+    // (« preHandler: requireAuthor », déclarée avant ou après), sinon il masque une liaison du module de même nom.
+    const d = this.lookupDecl(ctx.scope, node.text);
+    const local = d && !d.root;
+    if (!local && !this.moduleBindings.has(node.text)) return;
     const p = parent;
     if (!p) return;
     // Noms déclarés, membres et clés : pas un usage de la liaison.
@@ -475,6 +852,10 @@ class TsWalker {
     if ((ts.isFunctionDeclaration(p) || ts.isClassDeclaration(p) || ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isBindingElement(p) || ts.isFunctionExpression(p) || ts.isClassExpression(p)) && p.name === node) return;
     if (ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p) || ts.isExportSpecifier(p) || ts.isImportEqualsDeclaration(p) || ts.isQualifiedName(p) || ts.isJsxAttribute(p) || ts.isLabeledStatement(p) || ts.isBreakOrContinueStatement(p)) return;
     if (ts.isExportAssignment(p)) return;
+    if (local) {
+      this.pendName(ctx, ctx.sym, node.text, "reference", this.startLine(node), true);
+      return;
+    }
     if (ctx.sym === node.text) return;
     this.addRef(ctx.sym, node.text, "reference", this.startLine(node));
   }
@@ -485,10 +866,18 @@ class TsWalker {
     // Les identifiants du nom appelé ne sont pas comptés en plus comme « usages » de liaison.
     this.consumeChain(callee);
     if (!c) return;
+    // CC LOT 4 — « svc.send() » où « const svc = createMailer(core) » : « createMailer.send ».
+    if (c.root && c.member !== null && c.root !== "this" && c.text === `${c.root}.${c.member}` && this.instanceByDecl.size) {
+      const d = this.lookupDecl(ctx.scope, c.root);
+      const inst = d ? this.instanceByDecl.get(d.node) : undefined;
+      if (inst) return this.addRef(ctx.sym, `${inst}.${c.member}`, kind, line);
+    }
     if (c.root && c.member === null && BUILTIN_ROOTS.has(c.root) && !this.moduleBindings.has(c.root)) return;
     if (c.root && c.member !== null && BUILTIN_ROOTS.has(c.root) && !this.moduleBindings.has(c.root)) return;
     if (c.member !== null && c.root !== "this" && COMMON_METHODS.has(c.member) && !(c.root && this.moduleBindings.has(c.root))) return;
     if (c.text === "super" || c.text === "this") return;
+    // CC LOT 4 — nom nu déclaré localement : relié après le parcours à la déclaration la plus proche.
+    if (c.member === null && c.root === c.text && this.pendName(ctx, ctx.sym, c.text, kind, line, false)) return;
     this.addRef(ctx.sym, c.text, kind, line);
   }
 
@@ -596,9 +985,11 @@ class TsWalker {
         continue;
       }
       const name = d.name.text;
+      this.recordInit(null, name, d.initializer);
       const fn = functionInitializer(d.initializer);
       if (fn) {
         const s = this.addSymbol({ local: name, name, kind: this.kindForFunction(name), lineStart: this.startLine(d), lineEnd: this.endLine(d), signature: this.signature(name, fn), exported, docstring: this.doc(d) ?? this.doc(st), parent: null, tokens: [] });
+        if (s) this.markFactory(fn, s.local);
         this.visitChildren(d, { ...ctx, sym: s?.local ?? ctx.sym, inFunction: true });
         continue;
       }
@@ -612,6 +1003,16 @@ class TsWalker {
       }
       const s = this.addSymbol({ local: name, name, kind: isConst ? "constant" : "variable", lineStart: this.startLine(d), lineEnd: this.endLine(d), signature: cleanText(`${isConst ? "const" : "let"} ${name}${d.type ? `: ${this.typeText(d.type)}` : ""}`, MAX_SIGNATURE), exported, docstring: this.doc(d) ?? this.doc(st), parent: null, tokens: [] });
       this.visitChildren(d, { ...ctx, sym: s?.local ?? ctx.sym });
+    }
+  }
+
+  /** CC LOT 4 — déclarations dans un corps de fonction : fonctions nommées → symboles locaux ; le reste est parcouru. */
+  private onLocalVariables(st: ts.VariableStatement, ctx: Ctx) {
+    for (const m of st.modifiers ?? []) this.visit(m, ctx, st);
+    for (const d of st.declarationList.declarations) {
+      const fn = ts.isIdentifier(d.name) ? functionInitializer(d.initializer) : null;
+      if (fn && ts.isIdentifier(d.name)) this.localFunction(d.name, d, fn, ctx);
+      else this.visit(d, ctx, st.declarationList);
     }
   }
 
@@ -663,44 +1064,185 @@ class TsWalker {
       this.consumed.add(callee);
       return this.visitChildren(call, ctx);
     }
+    const receiver = ts.isPropertyAccessExpression(callee) ? unwrap(callee.expression) : null;
+    const receiverName = receiver && ts.isIdentifier(receiver) && (ROUTE_RECEIVERS.has(receiver.text) || this.receiverPrefix.has(receiver.text)) ? receiver.text : null;
     // Déclaration de route : app.get('/x', [options,] async (req, reply) => { … }).
-    if (ts.isPropertyAccessExpression(callee) && HTTP_METHODS.has(callee.name.text) && ts.isIdentifier(unwrap(callee.expression)) && ROUTE_RECEIVERS.has((unwrap(callee.expression) as ts.Identifier).text)) {
+    if (receiverName && ts.isPropertyAccessExpression(callee) && HTTP_METHODS.has(callee.name.text)) {
       const first = call.arguments[0];
-      if (first && ts.isStringLiteralLike(first) && first.text.startsWith("/")) {
-        const handlerIdx = [...call.arguments].map((a, i) => (isFunctionLike(unwrap(a)) ? i : -1)).filter((i) => i > 0).pop();
-        const method = callee.name.text === "all" ? "ALL" : callee.name.text.toUpperCase();
-        const routeName = `${method} ${scrubRoutePath(first.text)}`;
-        this.consumeChain(callee);
-        this.token(ctx.sym, callee.name.text);
-        if (handlerIdx === undefined) {
-          // Gestionnaire nommé (« router.post('/x', controller.create) ») : la route est un symbole qui y renvoie.
-          const s = this.addSymbol({ local: routeName, name: routeName, kind: "route_handler", lineStart: this.startLine(call), lineEnd: this.endLine(call), signature: cleanText(routeName, MAX_SIGNATURE), exported: false, docstring: null, parent: ctx.sym === MODULE_LOCAL ? null : ctx.sym, tokens: [], meta: { route: { method, path: scrubRoutePath(first.text) } } });
-          const sym = s?.local ?? ctx.sym;
-          if (s && ctx.sym !== MODULE_LOCAL) this.addRef(ctx.sym, s.local, "reference", line);
-          const last = call.arguments.length > 1 ? unwrap(call.arguments[call.arguments.length - 1]) : null;
-          const target = last && (ts.isIdentifier(last) || ts.isPropertyAccessExpression(last)) ? calleeName(last) : null;
-          if (target && !target.text.startsWith("*") && !target.text.includes("…")) this.addRef(sym, target.text, "reference", line);
-          call.arguments.forEach((a) => this.visit(a, { ...ctx, sym }, call));
-          return;
-        }
-        call.arguments.forEach((a, i) => {
-          if (i === handlerIdx) {
-            const h = unwrap(a) as ts.ArrowFunction | ts.FunctionExpression;
-            const s = this.addSymbol({ local: routeName, name: routeName, kind: "route_handler", lineStart: this.startLine(h), lineEnd: this.endLine(h), signature: cleanText(routeName, MAX_SIGNATURE), exported: false, docstring: null, parent: ctx.sym === MODULE_LOCAL ? null : ctx.sym, tokens: [], meta: { route: { method, path: scrubRoutePath(first.text) } } });
-            if (s && ctx.sym !== MODULE_LOCAL) this.addRef(ctx.sym, s.local, "reference", line);
-            this.visitChildren(h, { ...ctx, sym: s?.local ?? ctx.sym, inFunction: true });
-          } else this.visit(a, ctx, call);
-        });
-        return;
-      }
+      if (first && ts.isStringLiteralLike(first) && first.text.startsWith("/")) return this.onRoute(call, callee, receiverName, first.text, ctx, line);
+    }
+    // CC LOT 4 — montage d'un plugin de routes : app.register(plugin, { prefix }) ; app.use('/x', router).
+    if (receiverName && ts.isPropertyAccessExpression(callee) && (callee.name.text === "register" || callee.name.text === "use") && call.arguments.length) {
+      if (this.onMount(call, callee.name.text, receiverName, ctx, line)) return;
     }
     // Ligne de l'appel : celle du nom appelé (« .select( » d'une chaîne écrite sur plusieurs lignes).
     const callLine = ts.isPropertyAccessExpression(callee) ? this.startLine(callee.name) : line;
-    // Fonctions SQL appelées depuis le code : supabase.rpc('nom', …).
-    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "rpc" && call.arguments.length && ts.isStringLiteralLike(call.arguments[0]) && /^[A-Za-z_][\w$]{0,62}$/.test(call.arguments[0].text)) {
-      this.addRef(ctx.sym, call.arguments[0].text, "call", this.startLine(call.arguments[0]), true);
-    }
+    this.onDatabaseCall(call, callee, ctx, callLine);
     this.callRef(call.expression, "call", ctx, callLine);
     this.visitChildren(call, ctx);
+  }
+
+  private onRoute(call: ts.CallExpression, callee: ts.PropertyAccessExpression, receiverName: string, rawPath: string, ctx: Ctx, line: number) {
+    const handlerIdx = [...call.arguments].map((a, i) => (isFunctionLike(unwrap(a)) ? i : -1)).filter((i) => i > 0).pop();
+    const method = callee.name.text === "all" ? "ALL" : callee.name.text.toUpperCase();
+    const routePath = scrubRoutePath(rawPath);
+    const routeName = `${method} ${routePath}`;
+    this.consumeChain(callee);
+    this.token(ctx.sym, callee.name.text);
+    const lastIdx = handlerIdx ?? call.arguments.length - 1;
+    const guards = this.guardFlags(call.arguments.slice(1, Math.max(1, lastIdx)), ctx);
+    const prefix = this.receiverPrefix.get(receiverName) ?? "";
+    const route: Record<string, unknown> = { method, path: routePath, receiver: receiverName, ...(prefix ? { prefix: scrubRoutePath(prefix) } : {}), auth: guards.auth, rate_limited: guards.rateLimited };
+    if (handlerIdx === undefined) {
+      // Gestionnaire nommé (« router.post('/x', controller.create) ») : la route est un symbole qui y renvoie.
+      const s = this.addSymbol({ local: routeName, name: routeName, kind: "route_handler", lineStart: this.startLine(call), lineEnd: this.endLine(call), signature: cleanText(routeName, MAX_SIGNATURE), exported: false, docstring: null, parent: ctx.sym === MODULE_LOCAL ? null : ctx.sym, tokens: [], meta: { route } });
+      const sym = s?.local ?? ctx.sym;
+      if (s && ctx.sym !== MODULE_LOCAL) this.addRef(ctx.sym, s.local, "reference", line);
+      const last = call.arguments.length > 1 ? unwrap(call.arguments[call.arguments.length - 1]) : null;
+      const target = last && (ts.isIdentifier(last) || ts.isPropertyAccessExpression(last)) ? calleeName(last) : null;
+      if (target && !target.text.startsWith("*") && !target.text.includes("…") && !(target.member === null && this.pendName(ctx, sym, target.text, "reference", line, false))) this.addRef(sym, target.text, "reference", line);
+      call.arguments.forEach((a) => this.visit(a, { ...ctx, sym }, call));
+      return;
+    }
+    const h = unwrap(call.arguments[handlerIdx]) as ts.ArrowFunction | ts.FunctionExpression;
+    const s = this.addSymbol({ local: routeName, name: routeName, kind: "route_handler", lineStart: this.startLine(h), lineEnd: this.endLine(h), signature: cleanText(routeName, MAX_SIGNATURE), exported: false, docstring: null, parent: ctx.sym === MODULE_LOCAL ? null : ctx.sym, tokens: [], meta: { route } });
+    if (s && ctx.sym !== MODULE_LOCAL) this.addRef(ctx.sym, s.local, "reference", line);
+    // CC LOT 4 — les options (gardes, « preHandler ») sont des dépendances de la route : attribuées à son gestionnaire.
+    const sym = s?.local ?? ctx.sym;
+    call.arguments.forEach((a, i) => {
+      if (i === handlerIdx) this.visitChildren(h, { ...ctx, sym, inFunction: true });
+      else this.visit(a, { ...ctx, sym }, call);
+    });
+  }
+
+  /**
+   * Montage : plugin écrit sur place (« app.register(async (v1) => { v1.register(postsRoutes) }, { prefix: '/v1' }) » :
+   * son paramètre devient un receveur de routes, préfixe compris) ou plugin nommé (montage gardé pour le calcul
+   * des chemins complets). Rend vrai si l'appel a été entièrement parcouru ici.
+   */
+  private onMount(call: ts.CallExpression, verb: string, receiverName: string, ctx: Ctx, line: number): boolean {
+    const base = this.receiverPrefix.get(receiverName) ?? "";
+    let targetArg: ts.Expression | undefined;
+    let own = "";
+    if (verb === "register") {
+      targetArg = call.arguments[0];
+      const opts = call.arguments[1] ? unwrap(call.arguments[1]) : null;
+      if (opts && ts.isObjectLiteralExpression(opts)) {
+        for (const p of opts.properties) {
+          if (ts.isPropertyAssignment(p) && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === "prefix" && ts.isStringLiteralLike(unwrap(p.initializer))) own = (unwrap(p.initializer) as ts.StringLiteralLike).text;
+        }
+      }
+    } else {
+      // Express : app.use('/api', router) ; app.use(router).
+      const first = unwrap(call.arguments[0]);
+      if (ts.isStringLiteralLike(first)) {
+        if (!first.text.startsWith("/") || call.arguments.length < 2) return false;
+        own = first.text;
+        targetArg = call.arguments[call.arguments.length - 1];
+      } else targetArg = call.arguments[0];
+    }
+    if (!targetArg) return false;
+    const prefix = joinRoutePath(base, own === "/" ? "" : own).replace(/^\/$/, "");
+    const target = unwrap(targetArg);
+    if (isFunctionLike(target)) {
+      const p0 = target.parameters[0]?.name;
+      if (!p0 || !ts.isIdentifier(p0)) return false;
+      this.consumeChain(call.expression);
+      const had = this.receiverPrefix.has(p0.text);
+      const saved = this.receiverPrefix.get(p0.text);
+      this.receiverPrefix.set(p0.text, prefix);
+      try {
+        for (const a of call.arguments) {
+          if (a === targetArg) this.visitChildren(target, { ...ctx, inFunction: true });
+          else this.visit(a, ctx, call);
+        }
+      } finally {
+        if (had) this.receiverPrefix.set(p0.text, saved!);
+        else this.receiverPrefix.delete(p0.text);
+      }
+      return true;
+    }
+    if ((ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) && this.mounts.length < MAX_MOUNTS_PER_FILE) {
+      const c = calleeName(target);
+      // Montage écrit au niveau du module sur une variable (« api.use('/feed', feed) ») : le receveur est ce routeur.
+      const onModuleVar = ctx.sym === MODULE_LOCAL && !this.receiverPrefix.has(receiverName);
+      if (c && !c.text.startsWith("*") && !c.text.includes("…")) this.mounts.push({ from: ctx.sym, target: c.text, prefix: scrubRoutePath(prefix), line, ...(onModuleVar ? { receiver: receiverName } : {}) });
+    }
+    return false;
+  }
+
+  /**
+   * CC LOT 4 — accès aux bases écrits dans le code :
+   *   - fonctions SQL : « x.rpc('f') » (certain) et toute fonction ou méthode dont le nom commence par « rpc »
+   *     (« rpcService('f') », « core.base1.rpc(jeton, 'f') », « const rpc = base1Caller(…) ; rpc('f') ») : première
+   *     chaîne parmi les deux premiers arguments, retenue si une fonction SQL de ce nom est définie ;
+   *   - tables : « x.from('t').select() / .insert() / .update() / .upsert() / .delete() » (supabase-js, knex) ;
+   *     « storage.from('seau') » (fichiers) écarté.
+   * L'indice de base (« base1 ») est le dernier nom du receveur, ou ce qui initialise la variable appelée.
+   */
+  private onDatabaseCall(call: ts.CallExpression, callee: ts.Expression, ctx: Ctx, callLine: number) {
+    const fnName = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : null;
+    if (fnName && /^rpc/i.test(fnName)) {
+      const arg = call.arguments.slice(0, 2).map(unwrap).find((a) => ts.isStringLiteralLike(a)) as ts.StringLiteralLike | undefined;
+      if (arg && SQL_NAME.test(arg.text)) {
+        const exact = ts.isPropertyAccessExpression(callee) && fnName === "rpc";
+        let hint: string | undefined;
+        if (ts.isPropertyAccessExpression(callee)) hint = receiverHint(callee.expression);
+        else {
+          const init = this.initNames(ctx.sym, fnName);
+          hint = init?.find((n) => n !== fnName && n.length <= 40)?.toLowerCase();
+        }
+        this.addRef(ctx.sym, arg.text, "call", this.startLine(arg), { sql: true, ...(exact ? {} : { sqlCandidate: true }), ...(hint ? { hint } : {}) });
+      }
+    } else if (ts.isIdentifier(callee) && call.arguments.length && (this.instanceByDecl.size || this.rpcWrapperByDecl.size)) {
+      // CC LOT 4 — appelant gardé dans une constante (« const as = base1Caller(core, req); as('list_home_items') »)
+      // ou enveloppe d'un RPC (« svc('notify_turn_event') ») : candidat, base suggérée par la fabrique ou le RPC.
+      const arg = unwrap(call.arguments[0]);
+      if (ts.isStringLiteralLike(arg) && SQL_NAME.test(arg.text)) {
+        // Portée lexicale : un paramètre ou une variable de même nom masque l'enveloppe ou l'instance.
+        const d = this.lookupDecl(ctx.scope, callee.text);
+        const wrapped = d ? this.rpcWrapperByDecl.get(d.node) : undefined;
+        const made = wrapped || !d ? null : this.instanceByDecl.get(d.node);
+        const raw = wrapped ?? made;
+        if (raw) {
+          const hint = raw !== "-" && raw.length <= 40 ? raw.toLowerCase() : undefined;
+          this.addRef(ctx.sym, arg.text, "call", this.startLine(arg), { sql: true, sqlCandidate: true, ...(hint ? { hint } : {}) });
+        }
+      }
+    } else if (ts.isCallExpression(callee) && call.arguments.length) {
+      // CC LOT 4 — appelant rendu par un appel (« base1Caller(core, req)('item_visible', {…}) ») et nommé sur place :
+      // candidat seulement (gardé si une fonction SQL du projet porte ce nom), base suggérée par la fabrique.
+      const arg = unwrap(call.arguments[0]);
+      if (ts.isStringLiteralLike(arg) && SQL_NAME.test(arg.text)) {
+        const hint = receiverHint(callee);
+        this.addRef(ctx.sym, arg.text, "call", this.startLine(arg), { sql: true, sqlCandidate: true, ...(hint ? { hint } : {}) });
+      }
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+      const method = callee.name.text;
+      const inner = unwrap(callee.expression);
+      if (TABLE_METHODS[method] && ts.isCallExpression(inner)) {
+        const t = this.tableOfFrom(inner);
+        if (t) {
+          this.tableCalls.add(inner);
+          this.addRef(ctx.sym, t.name, TABLE_METHODS[method], callLine, { table: true, tableCandidate: true, ...(t.hint ? { hint: t.hint } : {}) });
+        }
+      } else if (method === "from" && !this.tableCalls.has(call)) {
+        const t = this.tableOfFrom(call);
+        if (t) this.addRef(ctx.sym, t.name, "reference", callLine, { table: true, tableCandidate: true, ...(t.hint ? { hint: t.hint } : {}) });
+      }
+    }
+  }
+
+  /** « x.from('t') » → table t (hors « Array.from », « storage.from », « Buffer.from »…). */
+  private tableOfFrom(call: ts.CallExpression): { name: string; hint?: string } | null {
+    const callee = unwrap(call.expression);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "from" || call.arguments.length !== 1) return null;
+    const arg = unwrap(call.arguments[0]);
+    if (!ts.isStringLiteralLike(arg) || !TABLE_NAME.test(arg.text)) return null;
+    const c = calleeName(callee);
+    if (!c || (c.root && BUILTIN_ROOTS.has(c.root) && !this.moduleBindings.has(c.root))) return null;
+    if (/(^|\.)storage(\.|$)/i.test(c.text)) return null;
+    return { name: arg.text, hint: receiverHint(callee.expression) };
   }
 }

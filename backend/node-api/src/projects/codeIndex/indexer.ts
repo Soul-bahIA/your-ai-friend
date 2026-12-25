@@ -15,6 +15,12 @@
 //   gardés tels quels (« préservés »), sans événement « deleted ».
 // Rien du contenu n'est stocké : chemins, empreintes SHA-256, noms, positions, signatures sans valeurs par défaut,
 // première ligne de documentation, identifiants — masqués. Une seule indexation à la fois par projet.
+//
+// CC LOT 4 (Code Knowledge Graph) : les migrations SQL lues sont REJOUÉES (graph/dbModel.ts) pour obtenir le schéma
+// actuel de chaque base ; les appels SQL et les tables visées sont résolus vers la définition ACTUELLE (base de
+// l'appelant, indice « base1 », proximité ; sinon gardés par nom) ; puis, dans la même transaction, les tables
+// soulbah.db_* (bases, tables, colonnes, relations, index, politiques, fonctions, déclencheurs, usages par le code)
+// et soulbah.api_* (services, endpoints à chemin complet, dépendances) sont écrites par écarts (graph/writer.ts).
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pool, withTransaction } from "../../db.js";
@@ -22,10 +28,13 @@ import { audit } from "../../v2/audit.js";
 import { getProject, openCheckedReader, patternsOf, RegistryError, refuseDuringStop, REPO_COLS, stopCheckpoint, usableProject, type ProjectRow, type RepositoryRow } from "../registry.js";
 import type { ProjectReader } from "../reader.js";
 import { extractPython, knownPython } from "./pyExtractor.js";
-import { buildRepoContext, fromSymbolId, SymbolResolver, type IndexedFile } from "./resolve.js";
+import { buildRepoContext, fromSymbolId, SymbolResolver, type IndexedFile, type SqlCanon } from "./resolve.js";
 import { extractSql } from "./sqlExtractor.js";
 import { extractTypeScript, TS_EXTENSIONS } from "./tsExtractor.js";
-import { cleanSpecifier, MODULE_LOCAL, type FileExtraction, type Language } from "./types.js";
+import { cleanSpecifier, MODULE_LOCAL, TEST_FILE, type FileExtraction, type Language } from "./types.js";
+import { buildApiModel, type ComponentRef } from "../graph/apiModel.js";
+import { buildSourceModels, buildSqlCanon, sqlStates, type DefRef, type MigrationInput, type SourceModel } from "../graph/dbModel.js";
+import { writeGraph, type GraphWriteReport, type SymbolFacts } from "../graph/writer.js";
 import { fileKey, loadExisting, symbolFingerprint, symbolKey, writeDiff, type Existing, type Rows, type WriteReport } from "./writer.js";
 
 export const INDEX_STOP_REFUSAL = "STOP SOULBAH actif : indexation du code refusée";
@@ -84,6 +93,65 @@ export interface IndexResult {
   /** Lignes réellement écrites (l'écriture se fait par différence avec l'index précédent). */
   writes: WriteReport;
   repositories: (RepositoryIndexReport & { opened: string[] })[];
+  /** CC LOT 4 — bases (rejeu des migrations), endpoints, usages des tables, écritures du graphe. */
+  intelligence: IntelligenceReport;
+}
+
+export interface IntelligenceReport {
+  model_ms: number;
+  graph_write_ms: number;
+  databases: GraphWriteReport["sources"];
+  api: ReturnType<typeof buildApiModel>["stats"];
+  endpoints: number;
+  table_usages: number;
+  api_dependencies: number;
+  sql_states: Record<string, number>;
+  writes: GraphWriteReport["writes"];
+  /**
+   * Graphe NON réécrit, et pourquoi : listage incomplet d'un dépôt (dossier illisible, plafond) ou migration SQL
+   * illisible. Le rejeu ne verrait qu'une partie des migrations et effacerait des tables qui existent toujours :
+   * le graphe précédent est gardé tel quel (comme les fichiers non listés de l'index).
+   */
+  skipped: "incomplete_listing" | "migration_unreadable" | null;
+}
+
+/** Symboles SQL décrits par le rejeu (fonctions, tables et vues, politiques, déclencheurs). */
+const SQL_STATEFUL = (kind: string, sqlKind: unknown) => kind === "sql_function" || kind === "sql_table" || sqlKind === "policy" || sqlKind === "trigger";
+
+/**
+ * Bases du projet (une par dossier de migrations) et état de chaque définition SQL de l'index : « current »,
+ * « superseded » (redéfinie plus tard), « dropped » ; « outside » pour une définition SQL hors migrations quand le
+ * projet a des migrations (modèle, test, brouillon : jamais appliquée telle quelle). Rangé dans les métadonnées.
+ */
+function modelDatabases(reads: RepoRead[]): { models: SourceModel[]; states: Record<string, number> } {
+  const inputs: MigrationInput[] = [];
+  for (const r of reads) for (const f of r.files) if (f.extraction?.ddl) inputs.push({ repositoryId: f.repositoryId, repositoryName: f.repositoryName, path: f.path, sha256: f.sha256, ddl: f.extraction.ddl });
+  const models = buildSourceModels(inputs);
+  const sqlSymbols: Parameters<typeof sqlStates>[1] = [];
+  for (const r of reads) {
+    for (const f of r.files) {
+      if (f.language !== "sql" || !f.extraction) continue;
+      for (const s of f.extraction.symbols) {
+        const sqlKind = s.meta?.sql_kind;
+        if (SQL_STATEFUL(s.kind, sqlKind)) sqlSymbols.push({ repositoryId: f.repositoryId, path: f.path, local: s.local, kind: s.kind, sqlKind: typeof sqlKind === "string" ? sqlKind : null, qname: s.local, table: typeof s.meta?.table === "string" ? s.meta.table : null });
+      }
+    }
+  }
+  const states = sqlStates(models, sqlSymbols);
+  const counts: Record<string, number> = {};
+  for (const r of reads) {
+    for (const f of r.files) {
+      if (f.language !== "sql" || !f.extraction) continue;
+      for (const s of f.extraction.symbols) {
+        if (!SQL_STATEFUL(s.kind, s.meta?.sql_kind)) continue;
+        const st = states.get(`${f.repositoryId}\u0000${f.path}\u0000${s.local}`) ?? (models.length ? "outside" : null);
+        if (!st) continue;
+        s.meta = { ...(s.meta ?? {}), sql_state: st };
+        counts[st] = (counts[st] ?? 0) + 1;
+      }
+    }
+  }
+  return { models, states: counts };
 }
 
 interface RepoRead {
@@ -256,10 +324,10 @@ const storedPath = (p: string) => p.slice(0, 1000);
 const storedQualified = (local: string) => local.slice(0, 600) || "?";
 
 /** Lignes à écrire (résolution comprise) et compteurs du rapport. */
-async function buildRows(project: ProjectRow, reads: RepoRead[]) {
+async function buildRows(project: ProjectRow, reads: RepoRead[], canon: SqlCanon | null) {
   const contexts = new Map(reads.map((r) => [r.repo.id, buildRepoContext(r.files, r.configs)]));
   const all = reads.flatMap((r) => r.files);
-  const resolver = new SymbolResolver(contexts, all);
+  const resolver = new SymbolResolver(contexts, all, canon);
   const now = new Date();
   const rows: Rows = { files: [], symbols: [], refs: [], deps: [] };
   const perRepo = new Map<string, { refs: number; resolved: number; internal: number; external: number }>();
@@ -312,10 +380,15 @@ async function buildRows(project: ProjectRow, reads: RepoRead[]) {
     }
     for (const ref of ex.refs) {
       if (ref.sqlCandidate && !resolver.hasSqlFunction(ref.toName)) continue;
+      // Table repérée par sa forme (FROM x, .from('x'), SQL d'une chaîne) : retenue si le projet définit x.
+      if (ref.tableCandidate && !resolver.hasSqlTable(ref.toName)) continue;
       const from = fromSymbolId(f, ref);
       if (!from || !written.has(from)) continue;
       const to = resolver.resolve(f, ref);
-      rows.refs.push({ id: randomUUID(), project_id: project.id, from_symbol_id: from, to_symbol_id: to, to_name: ref.toName.slice(0, 600), kind: ref.kind, line: Math.max(1, ref.line) });
+      // Nature SQL de la cible (appel RPC ou SQL, table lue ou écrite) : une référence NON résolue de ce genre ne se
+      // confond pas, dans l'analyse d'impact, avec un appel du code qui porte le même nom.
+      const targetKind = ref.sql ? "sql_function" : (ref.table || f.language === "sql") && (ref.kind === "read" || ref.kind === "write" || ref.kind === "reference") ? "sql_table" : null;
+      rows.refs.push({ id: randomUUID(), project_id: project.id, from_symbol_id: from, to_symbol_id: to, to_name: ref.toName.slice(0, 600), kind: ref.kind, line: Math.max(1, ref.line), target_kind: targetKind });
       refRepo.push(f.repositoryId);
     }
   }
@@ -347,7 +420,7 @@ async function buildRows(project: ProjectRow, reads: RepoRead[]) {
     else st.external += 1;
     return true;
   });
-  return { rows, perRepo, now };
+  return { rows, perRepo, now, resolver, writtenSymbols };
 }
 
 function emptyReport(name: string): RepositoryIndexReport {
@@ -403,8 +476,17 @@ async function indexRepositories(project: ProjectRow, ctx: { actor: string; user
     throw e;
   }
   await checkpoint();
+  // CC LOT 4 — schéma actuel des bases (rejeu des migrations lues ; mémoire seulement, aucune connexion).
+  const modelStart = Date.now();
+  const { models, states } = modelDatabases(reads);
+  const modelMs = Date.now() - modelStart;
+  await checkpoint();
   const readDone = Date.now();
   let resolveMs = 0;
+  let graphMs = 0;
+  let graph: GraphWriteReport | null = null;
+  let graphSkipped: IntelligenceReport["skipped"] = null;
+  let apiStats: IntelligenceReport["api"] | null = null;
 
   // 2 et 3. Sous verrou du projet, dans UNE transaction : identifiants repris de l'index précédent, résolution
   // (mémoire seulement), puis écriture des seuls écarts. STOP : voir l'en-tête (début, puis fin sous verrou).
@@ -431,7 +513,11 @@ async function indexRepositories(project: ProjectRow, ctx: { actor: string; user
       }
       const t = Date.now();
       reuseIds(reads, existing);
-      const { rows, perRepo, now } = await buildRows(project, reads);
+      // Symbole de l'instruction qui définit un objet d'une base (identifiants repris : stables d'une indexation à l'autre).
+      const byPath = new Map(reads.flatMap((r) => r.files.map((f) => [`${f.repositoryId}\u0000${f.path}`, f] as const)));
+      const defId = (d: DefRef) => (d.local ? byPath.get(`${d.repositoryId}\u0000${d.path}`)?.symbolIds.get(d.local) ?? null : null);
+      const canon = models.length ? buildSqlCanon(models, defId) : null;
+      const { rows, perRepo, now, resolver, writtenSymbols } = await buildRows(project, reads, canon);
       resolveMs = Date.now() - t;
       const symbolsByFile = new Map<string, { kind: string }[]>();
       for (const s of rows.symbols) {
@@ -466,6 +552,47 @@ async function indexRepositories(project: ProjectRow, ctx: { actor: string; user
       }
 
       writes = await writeDiff(q, repoIds, existing, rows, preserved);
+
+      // CC LOT 4 — graphe des bases et des API (écarts seulement), dans la même transaction.
+      const g0 = Date.now();
+      const components = (await q.query("SELECT id, name, repository_id, path FROM soulbah.project_components WHERE project_id = $1 ORDER BY key", [project.id])).rows.map((c: { id: string; name: string; repository_id: string | null; path: string | null }) => ({ id: c.id, name: c.name, repositoryId: c.repository_id, path: c.path })) as ComponentRef[];
+      const allFiles = reads.flatMap((r) => r.files);
+      const api = buildApiModel(allFiles, resolver, components);
+      api.endpoints = api.endpoints.filter((e) => writtenSymbols.has(e.handlerId));
+      api.services = api.services.filter((s) => api.endpoints.some((e) => e.service === s.name));
+      apiStats = api.stats;
+      const facts = new Map<string, SymbolFacts>();
+      for (const f of allFiles) {
+        const test = TEST_FILE.test(f.path);
+        for (const s of f.extraction?.symbols ?? []) {
+          const id = f.symbolIds.get(s.local);
+          if (!id || !writtenSymbols.has(id)) continue;
+          facts.set(id, { fileId: f.id, path: f.path, kind: s.kind, sqlKind: typeof s.meta?.sql_kind === "string" ? s.meta.sql_kind : null, sqlState: typeof s.meta?.sql_state === "string" ? s.meta.sql_state : null, test });
+        }
+      }
+      const writtenDef = (d: DefRef) => {
+        const id = defId(d);
+        return id && writtenSymbols.has(id) ? id : null;
+      };
+      graphSkipped = reads.some((r) => r.reader.journal.listing.unreadableDirs || r.reader.journal.listing.truncated)
+        ? "incomplete_listing"
+        : reads.some((r) => r.files.some((f) => f.language === "sql" && f.state === "failed"))
+          ? "migration_unreadable"
+          : null;
+      graph = graphSkipped ? null : await writeGraph(q, { projectId: project.id, repositoryIds: repoIds, models, api, idOf: writtenDef, refs: rows.refs, symbols: facts, now });
+      graphMs = Date.now() - g0;
+      if (graph) await audit(
+        {
+          userId: ctx.userId,
+          actor: ctx.actor,
+          action: "project.code_graph_built",
+          entity: "project",
+          entityId: project.id,
+          // Compteurs seulement : aucun nom tiré du projet analysé (dossiers, tables), ni SQL, ni chemin.
+          data: { project: project.slug, databases: graph.sources.map((d) => ({ migrations: d.migrations, tables: d.tables, views: d.views, functions: d.functions, policies: d.policies, triggers: d.triggers, snapshot: d.snapshot })), endpoints: graph.endpoints, table_usages: graph.usages, api_dependencies: graph.api_dependencies, api: api.stats, sql_states: states, writes: graph.writes },
+        },
+        q,
+      );
 
       for (const r of reads) {
         const rep = reports.get(r.repo.id)!;
@@ -519,7 +646,9 @@ async function indexRepositories(project: ProjectRow, ctx: { actor: string; user
   const python = pythonState.used ? (knownPython() ? "available" : "absent") : "unused";
   const end = Date.now();
   const timings = { read_extract_ms: readDone - started, resolve_ms: resolveMs, write_ms: end - readDone - resolveMs };
-  return { project: project.slug, python, duration_ms: end - started, timings, writes: writes!, repositories: reads.map((r) => reports.get(r.repo.id)!) };
+  const g = graph as GraphWriteReport | null;
+  const intelligence: IntelligenceReport = { model_ms: modelMs, graph_write_ms: graphMs, databases: g?.sources ?? [], api: apiStats ?? { routes: 0, endpoints: 0, mounts: 0, mounts_resolved: 0, duplicates: 0, unmounted_roots: 0 }, endpoints: g?.endpoints ?? 0, table_usages: g?.usages ?? 0, api_dependencies: g?.api_dependencies ?? 0, sql_states: states, writes: g?.writes ?? {}, skipped: graphSkipped };
+  return { project: project.slug, python, duration_ms: end - started, timings, writes: writes!, repositories: reads.map((r) => reports.get(r.repo.id)!), intelligence };
 }
 
 /** Échec inattendu (hors STOP et refus métier) : état « failed » visible dans le Control Center, sans détail. */

@@ -59,3 +59,7 @@ supabase/.temp/
 
 # Fixtures temporaires des tests du registre des projets (CC LOT 2) : hors de %TEMP% (AppData refusé)
 backend/node-api/.test-tmp/
+
+# Cas étiquetés des preuves sur un projet réel (CC LOT 4 : impact sur 224Connect) : ils décrivent l'intérieur du
+# projet analysé (routes, tables) → gardés en local ; seule leur empreinte SHA-256 est publiée dans la doc du lot.
+backend/node-api/test/e2e/private/

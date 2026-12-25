@@ -296,7 +296,7 @@ describe.skipIf(!RUN)("Code Indexer (CC LOT 3) sur Postgres réel", () => {
     const callers = [...cc.callers.resolved].map((c: Row) => `${c.path}:${(c.caller as Row).name}:${c.is_test}`).sort();
     expect(callers).toEqual(["src/channels.test.ts:channels.test.ts:true", "src/channels.ts:GET /api/channels:false"]);
     const route = (await lookup("GET /api/channels")).json();
-    expect(route.definitions).toEqual([expect.objectContaining({ kind: "route_handler", path: "src/channels.ts", meta: { route: { method: "GET", path: "/api/channels" } } })]);
+    expect(route.definitions).toEqual([expect.objectContaining({ kind: "route_handler", path: "src/channels.ts", meta: { route: expect.objectContaining({ method: "GET", path: "/api/channels" }) } })]); // CC LOT 4 : + auth, rate_limited, receiver
     const role = (await lookup("get_role")).json();
     expect(role.definitions.map((d: Row) => `${d.path}:${d.latest === true}`)).toEqual(["db/migrations/001_roles.sql:false", "db/migrations/002_roles.sql:true"]);
     const latest = role.definitions.find((d: Row) => d.latest).id as string;

@@ -194,6 +194,70 @@ interface Binding {
   imported: string;
 }
 
+/**
+ * CC LOT 4 — définitions SQL ACTUELLES de chaque base du projet (schéma obtenu en rejouant ses migrations,
+ * graph/dbModel.ts) : nom simple (minuscules) → définitions (base, schéma, symbole de l'instruction qui la définit).
+ */
+export interface SqlCanon {
+  sources: { repositoryId: string; dir: string; tokens: string[] }[];
+  functions: Map<string, SqlCanonDef[]>;
+  tables: Map<string, SqlCanonDef[]>;
+}
+export interface SqlCanonDef {
+  source: number;
+  schema: string;
+  id: string;
+  path: string;
+  line: number;
+}
+
+const segments = (p: string) => p.split("/").filter(Boolean);
+function sharedSegments(a: string, b: string): number {
+  const pa = segments(a);
+  const pb = segments(b);
+  let i = 0;
+  while (i < pa.length && i < pb.length && pa[i] === pb[i]) i += 1;
+  return i;
+}
+
+/**
+ * Choix d'une définition SQL parmi celles des bases du projet. Une seule base la définit : celle-là. Sinon, dans
+ * l'ordre : la base dont les migrations contiennent le fichier appelant (corps d'une fonction de la même base) ;
+ * la seule base désignée par l'indice de l'appel (« core.base1.rpc » → dossier « base1-coeur ») ; la base la plus
+ * proche du fichier (dossiers communs, si une seule l'est). Sinon AMBIGU : null (référence gardée par nom, jamais
+ * rattachée au hasard). Dans une base, une surcharge : la dernière définie.
+ */
+export function pickSqlDefinition(canon: SqlCanon, defs: SqlCanonDef[], from: { repositoryId: string; path: string }, hint?: string): SqlCanonDef | null {
+  if (!defs.length) return null;
+  const last = (list: SqlCanonDef[]) => list.reduce((a, b) => (sqlDefinitionOrder({ path: b.path, repository: "", line: b.line }, { path: a.path, repository: "", line: a.line }) > 0 ? b : a));
+  const bySource = new Map<number, SqlCanonDef[]>();
+  for (const d of defs) {
+    const l = bySource.get(d.source) ?? [];
+    l.push(d);
+    bySource.set(d.source, l);
+  }
+  if (bySource.size === 1) return last(defs);
+  const ids = [...bySource.keys()];
+  const own = ids.filter((i) => canon.sources[i].repositoryId === from.repositoryId && from.path.startsWith(`${canon.sources[i].dir}/`));
+  if (own.length === 1) return last(bySource.get(own[0])!);
+  if (hint) {
+    const h = hint.toLowerCase();
+    const hinted = ids.filter((i) => canon.sources[i].tokens.some((t) => t.length >= 3 && h.startsWith(t)));
+    if (hinted.length === 1) return last(bySource.get(hinted[0])!);
+  }
+  const near = ids.map((i) => ({ i, n: canon.sources[i].repositoryId === from.repositoryId ? sharedSegments(canon.sources[i].dir, from.path) : 0 }));
+  const best = Math.max(...near.map((x) => x.n));
+  const top = near.filter((x) => x.n === best);
+  if (best > 0 && top.length === 1) return last(bySource.get(top[0].i)!);
+  return null;
+}
+
+/** Nom SQL écrit (« Schema.Nom », « nom ») → { schéma ou null, nom simple }, en minuscules. */
+function sqlNameParts(raw: string): { schema: string | null; simple: string } {
+  const parts = raw.toLowerCase().split(".");
+  return { schema: parts.length >= 2 ? parts[parts.length - 2] : null, simple: parts[parts.length - 1] };
+}
+
 export class SymbolResolver {
   private readonly bindings = new Map<string, Map<string, Binding>>();
   private readonly moduleTargets = new Map<string, Map<string, IndexedFile | null>>();
@@ -203,7 +267,11 @@ export class SymbolResolver {
   /** Export d'un fichier déjà cherché (recherche complète) : rien n'est recalculé. */
   private readonly exportMemo = new Map<string, { file: IndexedFile; local: string } | null>();
 
-  constructor(private readonly contexts: Map<string, RepoContext>, allFiles: IndexedFile[]) {
+  constructor(
+    private readonly contexts: Map<string, RepoContext>,
+    allFiles: IndexedFile[],
+    private readonly canon: SqlCanon | null = null,
+  ) {
     const sqlFiles = allFiles
       .filter((f) => f.extraction && f.language === "sql")
       .sort((a, b) => sqlDefinitionOrder({ path: a.path, repository: a.repositoryName, line: 0 }, { path: b.path, repository: b.repositoryName, line: 0 }));
@@ -223,7 +291,42 @@ export class SymbolResolver {
   }
 
   hasSqlFunction(name: string): boolean {
-    return this.sqlFunctions.has(name) || this.sqlFunctions.has(name.split(".").pop() ?? name);
+    return !!this.canonDefs("functions", name)?.length || this.lastDefinition(this.sqlFunctions, name) !== null;
+  }
+
+  /** CC LOT 4 — une table (ou vue) de ce nom est-elle définie dans le projet ? */
+  hasSqlTable(name: string): boolean {
+    return !!this.canonDefs("tables", name)?.length || this.lastDefinition(this.sqlTables, name) !== null;
+  }
+
+  /**
+   * Dernière définition d'un nom hors modèle des bases. Un nom QUALIFIÉ n'est cherché que tel quel : « auth.users »
+   * (table de la plateforme, jamais dans les migrations du projet) ne désigne pas « public.users ».
+   */
+  private lastDefinition(map: Map<string, string>, raw: string): string | null {
+    const exact = map.get(raw) ?? map.get(raw.toLowerCase());
+    if (exact) return exact;
+    const { schema, simple } = sqlNameParts(raw);
+    // Sans schéma, ou « public » (schéma d'un nom défini sans schéma) : le nom simple. Autre schéma : rien.
+    return schema === null || schema === "public" ? (map.get(simple) ?? null) : null;
+  }
+
+  /** Définitions actuelles d'un nom (schéma écrit respecté ; sans schéma : « public » d'abord, s'il en a). */
+  private canonDefs(kind: "functions" | "tables", raw: string): SqlCanonDef[] | null {
+    if (!this.canon) return null;
+    const { schema, simple } = sqlNameParts(raw);
+    const all = this.canon[kind].get(simple);
+    if (!all?.length) return null;
+    if (schema) return all.filter((d) => d.schema === schema);
+    const pub = all.filter((d) => d.schema === "public");
+    return pub.length ? pub : all;
+  }
+
+  /** Fonction ou table SQL visée : définition actuelle choisie par `pickSqlDefinition`, sinon (hors migrations) la dernière. */
+  private resolveSql(kind: "functions" | "tables", file: IndexedFile, ref: ExtractedRef): string | null {
+    const defs = this.canonDefs(kind, ref.toName);
+    if (defs?.length && this.canon) return pickSqlDefinition(this.canon, defs, { repositoryId: file.repositoryId, path: file.path }, ref.hint)?.id ?? null;
+    return this.lastDefinition(kind === "functions" ? this.sqlFunctions : this.sqlTables, ref.toName);
   }
 
   /** Fichier cible de chaque import (mis en cache) : sert aussi aux dépendances entre fichiers. */
@@ -337,13 +440,8 @@ export class SymbolResolver {
 
   /** Identifiant du symbole appelé, ou null (référence par nom). */
   resolve(file: IndexedFile, ref: ExtractedRef): string | null {
-    if (ref.sql) {
-      const id = this.sqlFunctions.get(ref.toName) ?? this.sqlFunctions.get(ref.toName.split(".").pop() ?? ref.toName);
-      return id ?? null;
-    }
-    if (file.language === "sql") {
-      return this.sqlTables.get(ref.toName) ?? this.sqlTables.get(ref.toName.split(".").pop() ?? ref.toName) ?? null;
-    }
+    if (ref.sql) return this.resolveSql("functions", file, ref);
+    if (ref.table || file.language === "sql") return this.resolveSql("tables", file, ref);
     const parts = ref.toName.split(".");
     if (parts[0] === "*" || parts.includes("…")) return null;
     const bindings = this.bindingsOf(file);
@@ -358,6 +456,11 @@ export class SymbolResolver {
       return null;
     }
     const [root, ...rest] = parts;
+    // CC LOT 4 — symbole du même fichier nommé en entier (fonction locale « plugin.aide », méthode rendue par une fabrique).
+    if (root !== "this" && root !== "self" && root !== "cls") {
+      const exact = this.symbolByLocal(file, ref.toName);
+      if (exact) return exact;
+    }
     if (root === "this" || root === "self" || root === "cls") {
       const cls = this.classOf(file, ref.from);
       return cls && rest.length === 1 ? this.member(file, cls, rest[0]) : null;

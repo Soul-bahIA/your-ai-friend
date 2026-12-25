@@ -165,6 +165,10 @@ describe("Code (Control Center, CC LOT 3)", () => {
     resolve(response);
     await waitFor(() => expect(toastMock).toHaveBeenCalledWith({ title: code.indexSummary(response, "224Connect") }));
     expect(code.indexSummary(response, "224Connect").replace(/\s/g, " ")).toBe("224Connect : code indexé en 15,4 s — 2 555 fichier(s), 32 368 symbole(s), 2 fichier(s) en échec — réécrit : 4 symbole(s)");
+    // CC LOT 4 : graphe relevé, ou NON réécrit (listage incomplet) — l'ancien reste servi, c'est dit.
+    const graphOk = { databases: [{ name: "base1" }], endpoints: 1327, table_usages: 1, api_dependencies: 1, skipped: null };
+    expect(code.indexSummary({ ...response, intelligence: graphOk }, "224Connect")).toMatch(/graphe : 1 base\(s\), 1.327 endpoint\(s\)$/);
+    expect(code.indexSummary({ ...response, intelligence: { ...graphOk, skipped: "incomplete_listing" } }, "224Connect")).toMatch(/graphe non réécrit \(listage d'un dépôt incomplet\) : l'ancien reste servi$/);
     await waitFor(() => expect(m.overview).toHaveBeenCalledTimes(2));
     expect(m.index).toHaveBeenCalledWith("224connect");
   });

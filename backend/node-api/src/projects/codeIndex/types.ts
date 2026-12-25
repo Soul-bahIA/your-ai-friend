@@ -67,7 +67,40 @@ export interface ExtractedRef {
    * définie dans le projet (sinon c'est une fonction du moteur : count(, coalesce(…).
    */
   sqlCandidate?: boolean;
+  /**
+   * CC LOT 4 — table SQL visée depuis le code (« .from('t').select() », SQL écrit dans une chaîne) ou depuis un
+   * corps SQL (FROM / JOIN / INSERT INTO…) : résolue vers les tables définies par les migrations du projet.
+   */
+  table?: boolean;
+  /** Table repérée par sa forme : retenue seulement si une table de ce nom est définie dans le projet. */
+  tableCandidate?: boolean;
+  /**
+   * Indice de base (« base1 » dans « core.base1.rpc(…) ») : quand deux bases du projet définissent le même nom, la
+   * définition dont le chemin contient ce mot est préférée. Jamais stocké.
+   */
+  hint?: string;
 }
+
+/**
+ * CC LOT 4 — montage d'un plugin de routes (« app.register(postsRoutes, { prefix: '/v1' }) », FastAPI
+ * « app.include_router(router, prefix='/x') ») : sert à calculer le chemin COMPLET des routes. Conservé dans les
+ * métadonnées du symbole « module » du fichier qui monte.
+ */
+export interface RouteMount {
+  /** Symbole (nom local) d'où le montage est fait. */
+  from: string;
+  /** Plugin monté, tel qu'écrit (« postsRoutes », « feed_router », « routes.default »). */
+  target: string;
+  /** Préfixe complet connu à cet endroit (préfixes des plugins écrits sur place compris). */
+  prefix: string;
+  line: number;
+  /**
+   * Objet sur lequel le montage est fait, quand c'est une variable du MODULE (« api.use('/feed', feed) »,
+   * « api_router.include_router(feed_router) ») : les préfixes de CE routeur s'appliquent (routeurs imbriqués).
+   */
+  receiver?: string;
+}
+export const MAX_MOUNTS_PER_FILE = 500;
 
 export interface ImportBinding {
   /** Nom local dans le fichier importateur (« * » : tout le module, sans nom). */
@@ -97,6 +130,11 @@ export interface FileExtraction {
   exportAliases?: Record<string, string>;
   /** Échec d'analyse (erreur de syntaxe, imbrication excessive…) : le fichier est enregistré en « failed ». */
   error?: string;
+  /**
+   * CC LOT 4 — instructions de définition (DDL) d'un fichier de migration SQL, dans l'ordre : rejouées migration
+   * après migration pour obtenir le schéma ACTUEL de chaque base. Gardées en mémoire seulement (jamais stockées).
+   */
+  ddl?: import("../graph/ddl.js").DdlStatement[];
 }
 
 // --- bornes et masquage ---------------------------------------------------------------------------------

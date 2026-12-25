@@ -49,6 +49,9 @@ export interface IndexResponse {
     changes: { created: number; modified: number; deleted: number; unchanged: number } | null;
     files_opened: number;
   }[];
+  /** CC LOT 4 — graphe construit dans la même indexation (bases, endpoints). */
+  /** `skipped` : graphe NON réécrit (listage incomplet, migration illisible) — l'ancien reste servi. */
+  intelligence?: { databases: { name: string }[]; endpoints: number; table_usages: number; api_dependencies: number; skipped?: "incomplete_listing" | "migration_unreadable" | null };
 }
 
 export interface CodeSymbol {
@@ -199,6 +202,8 @@ export function indexSummary(o: IndexResponse, projectName: string): string {
     `${num(files)} fichier(s), ${num(symbols)} symbole(s)${failed ? `, ${num(failed)} fichier(s) en échec` : ""}`,
     rewritten.length ? `réécrit : ${rewritten.map(([n, l]) => `${num(n)} ${l}`).join(", ")}` : "aucun changement depuis le dernier index",
   ];
+  if (o.intelligence?.skipped) parts.push(`graphe non réécrit (${o.intelligence.skipped === "incomplete_listing" ? "listage d'un dépôt incomplet" : "migration SQL illisible"}) : l'ancien reste servi`);
+  else if (o.intelligence) parts.push(`graphe : ${num(o.intelligence.databases.length)} base(s), ${num(o.intelligence.endpoints)} endpoint(s)`);
   if (o.python === "absent") parts.push("Python absent : fichiers .py non analysés");
   return parts.join(" — ");
 }

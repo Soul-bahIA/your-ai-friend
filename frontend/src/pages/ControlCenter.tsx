@@ -31,6 +31,7 @@ import HistoryPanel from "@/components/controlCenter/HistoryPanel";
 import RolesPanel from "@/components/controlCenter/RolesPanel";
 import ProjectsPanel from "@/components/controlCenter/ProjectsPanel";
 import CodePanel from "@/components/controlCenter/CodePanel";
+import GraphPanel from "@/components/controlCenter/GraphPanel";
 
 const Notice = ({ title, children }: { title: string; children: React.ReactNode }) => (
   <Card className="max-w-2xl" data-testid="cc-notice">
@@ -171,6 +172,7 @@ const ControlCenter = () => {
             <TabsTrigger value="roles">Rôles</TabsTrigger>
             <TabsTrigger value="projects">Projets</TabsTrigger>
             <TabsTrigger value="code">Code</TabsTrigger>
+            <TabsTrigger value="graph">Graphe</TabsTrigger>
           </TabsList>
           <TabsContent value="health">
             <HealthPanel onSessionLost={() => void loadMe()} />
@@ -192,6 +194,9 @@ const ControlCenter = () => {
           </TabsContent>
           <TabsContent value="code">
             <CodePanel onSessionLost={() => void loadMe()} />
+          </TabsContent>
+          <TabsContent value="graph">
+            <GraphPanel onSessionLost={() => void loadMe()} />
           </TabsContent>
         </Tabs>
         <p className="text-[11px] text-muted-foreground">
